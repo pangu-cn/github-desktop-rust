@@ -90,6 +90,14 @@ pub enum RebasePauseKind {
     /// finish. The staged changes are ready to be folded into HEAD; the next
     /// commit must use the user's edited combined message.
     Squash,
+    /// An interactive `fixup -c` step whose message editor did not finish.
+    /// Like Squash, the staged changes must be folded into HEAD with the
+    /// user's edited message, while the fixup message is the initial base.
+    FixupMessage,
+    /// An interactive `exec` command failed after its preceding picks were
+    /// applied. Git leaves the rebase paused and expects Continue to resume at
+    /// the next instruction; the command is not rerun automatically.
+    ExecFailed,
     /// An interactive `break` instruction has been reached.
     Break,
     /// No conflicts or staged changes remain, but Git has not committed the
@@ -109,6 +117,7 @@ pub struct RebasePause {
     pub commit_oid: Option<String>,
     pub subject: Option<String>,
     /// Full prepared commit message from Git's rebase state, when available.
-    /// Reword and Squash pauses use this as the editable initial message.
+    /// Reword, Squash, and Fixup-message pauses use this as the editable
+    /// initial message.
     pub message: Option<String>,
 }

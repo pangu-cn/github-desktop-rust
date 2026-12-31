@@ -578,7 +578,9 @@ impl RepositoryService {
                 });
             }
         }
-        if line_selection_changes_no_newline_boundary(&view, source_staged, &selections) {
+        if view
+            .line_selection_changes_no_newline_boundary(source_staged, selections.iter().copied())
+        {
             return Err(AppError::InvalidInput {
                 field: "line",
                 message:
@@ -1256,7 +1258,10 @@ impl RepositoryService {
                 if pause.as_ref().is_some_and(|pause| {
                     matches!(
                         pause.kind,
-                        RebasePauseKind::Reword | RebasePauseKind::Squash
+                        RebasePauseKind::Reword
+                            | RebasePauseKind::Squash
+                            | RebasePauseKind::FixupMessage
+                            | RebasePauseKind::ExecFailed
                     )
                 }) {
                     let status = self.engine.status(&context.root).await?;
@@ -1390,11 +1395,57 @@ impl RepositoryService {
         expected_revision: u32,
         message: &str,
     ) -> Result<RepositoryView, AppError> {
+        self.apply_combined_pause_message(
+            repository_id,
+            expected_revision,
+            message,
+            RebasePauseKind::Squash,
+            "squash",
+            "apply the squash message",
+        )
+        .await
+    }
+
+    /// Complete a paused `fixup -c` step using the edited message, then
+    /// continue the remaining rebase todo.
+    ///
+    /// `fixup -c` folds the current commit's changes into HEAD like Fixup, but
+    /// Git prepares an editable message with the current fixup commit's
+    /// message and the previous commit's message commented out. The adapter
+    /// folds the staged result and the edited message into HEAD while
+    /// preserving HEAD's author. This use case is only available while Git is
+    /// paused at `RebasePauseKind::FixupMessage` with no unresolved conflicts.
+    pub async fn fixup_message_paused_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        message: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.apply_combined_pause_message(
+            repository_id,
+            expected_revision,
+            message,
+            RebasePauseKind::FixupMessage,
+            "fixup -c",
+            "apply the fixup -c message",
+        )
+        .await
+    }
+
+    async fn apply_combined_pause_message(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        message: &str,
+        expected_kind: RebasePauseKind,
+        message_label: &str,
+        action: &str,
+    ) -> Result<RepositoryView, AppError> {
         let message = message.trim();
         if message.is_empty() {
             return Err(AppError::InvalidInput {
                 field: "message",
-                message: "squash message must not be empty".into(),
+                message: format!("{message_label} message must not be empty"),
             });
         }
         let context = self
@@ -1403,13 +1454,15 @@ impl RepositoryService {
         require_operation(
             self.engine.operation_state(&context.root).await?,
             Some(RepositoryOperation::Rebase),
-            "apply the squash message",
+            action,
         )?;
         let pause = self.engine.rebase_pause_state(&context.root).await?;
-        if pause.as_ref().map(|pause| pause.kind) != Some(RebasePauseKind::Squash) {
+        if pause.as_ref().map(|pause| pause.kind) != Some(expected_kind) {
             return Err(AppError::InvalidInput {
                 field: "operation",
-                message: "a combined message can only be applied at a paused squash step".into(),
+                message: format!(
+                    "a combined message can only be applied at a paused {message_label} step"
+                ),
             });
         }
         let conflict_count = context
@@ -1424,7 +1477,7 @@ impl RepositoryService {
             });
         }
         self.engine
-            .complete_squash_commit(&context.root, message)
+            .complete_combined_commit(&context.root, message)
             .await?;
         let result = self
             .engine
@@ -1519,13 +1572,15 @@ impl RepositoryService {
                         RebasePauseKind::Edit
                             | RebasePauseKind::Reword
                             | RebasePauseKind::Squash
+                            | RebasePauseKind::FixupMessage
+                            | RebasePauseKind::ExecFailed
                             | RebasePauseKind::Break
                     )
                 })
         {
             return Err(AppError::InvalidInput {
                 field: "operation",
-                message: "skip is unavailable at an edit, reword, squash, or break rebase pause because Git's --skip does not drop the current commit there; use Continue or Abort".into(),
+                message: "skip is unavailable at an edit, reword, squash, fixup -c, exec failure, or break rebase pause because Git's --skip does not drop the current commit there; use Continue or Abort".into(),
             });
         }
         let result = self.engine.skip_operation(&context.root, operation).await;
@@ -1952,9 +2007,38 @@ fn validate_rebase_todo_instructions(
 
     let mut has_preceding_commit = false;
     for instruction in todo {
+        if instruction.action.needs_exec_command() {
+            let Some(command) = instruction
+                .exec_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            else {
+                return Err(AppError::InvalidInput {
+                    field: "todo",
+                    message: "an exec instruction needs a non-empty shell command".into(),
+                });
+            };
+            if command.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
+                return Err(AppError::InvalidInput {
+                    field: "todo",
+                    message: "an exec command must be a single line".into(),
+                });
+            }
+            has_preceding_commit = true;
+            continue;
+        }
+        if instruction.exec_command.is_some() {
+            return Err(AppError::InvalidInput {
+                field: "todo",
+                message: "only an exec instruction can carry a shell command".into(),
+            });
+        }
         match instruction.action {
             RebaseTodoAction::Drop => {}
-            RebaseTodoAction::Fixup | RebaseTodoAction::Squash => {
+            RebaseTodoAction::Fixup
+            | RebaseTodoAction::Squash
+            | RebaseTodoAction::FixupWithMessage => {
                 if !has_preceding_commit {
                     return Err(AppError::InvalidInput {
                         field: "todo",
@@ -1965,15 +2049,20 @@ fn validate_rebase_todo_instructions(
                             RebaseTodoAction::Squash => {
                                 "a squash instruction must follow a commit that is kept, not dropped"
                             }
-                            _ => unreachable!("matched only fixup and squash above"),
+                            RebaseTodoAction::FixupWithMessage => {
+                                "a fixup -c instruction must follow a commit that is kept, not dropped"
+                            }
+                            _ => unreachable!("matched only fixup, squash, and fixup -c above"),
                         }
                         .into(),
                     });
                 }
             }
-            RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
-                has_preceding_commit = true
-            }
+            RebaseTodoAction::Pick
+            | RebaseTodoAction::Reword
+            | RebaseTodoAction::Edit
+            | RebaseTodoAction::PickAndBreak => has_preceding_commit = true,
+            RebaseTodoAction::PickAndExec => unreachable!("exec commands were validated above"),
         }
     }
     Ok(())
@@ -2017,66 +2106,6 @@ fn require_operation(
             message: format!("cannot {action}: no Git operation is in progress"),
         }),
     }
-}
-
-fn line_selection_changes_no_newline_boundary(
-    view: &FileDiffView,
-    source_staged: bool,
-    selections: &[DiffLineSelection],
-) -> bool {
-    for (hunk_index, hunk) in view.hunks.iter().enumerate() {
-        let mut old_closed = false;
-        let mut new_closed = false;
-        let mut previous_emitted_prefix = None;
-        let mut previous_kept = false;
-        for (line_index, line) in hunk.lines.iter().enumerate() {
-            if line.kind == DiffLineKindView::Note {
-                if previous_kept {
-                    match previous_emitted_prefix {
-                        Some(b' ') => {
-                            old_closed = true;
-                            new_closed = true;
-                        }
-                        Some(b'-') => old_closed = true,
-                        Some(b'+') => new_closed = true,
-                        _ => {}
-                    }
-                }
-                previous_kept = false;
-                continue;
-            }
-            let selected = selections
-                .binary_search(&DiffLineSelection {
-                    hunk_index,
-                    line_index,
-                })
-                .is_ok();
-            let prefix = match (line.kind, source_staged, selected) {
-                (DiffLineKindView::Context, _, _) => Some(b' '),
-                (DiffLineKindView::Addition, false, true) => Some(b'+'),
-                (DiffLineKindView::Addition, false, false) => None,
-                (DiffLineKindView::Addition, true, true) => Some(b'-'),
-                (DiffLineKindView::Addition, true, false) => Some(b' '),
-                (DiffLineKindView::Deletion, false, true) => Some(b'-'),
-                (DiffLineKindView::Deletion, false, false) => Some(b' '),
-                (DiffLineKindView::Deletion, true, true) => Some(b'+'),
-                (DiffLineKindView::Deletion, true, false) => None,
-                (DiffLineKindView::Note, _, _) => None,
-            };
-            if let Some(prefix) = prefix {
-                let touches_old = prefix == b' ' || prefix == b'-';
-                let touches_new = prefix == b' ' || prefix == b'+';
-                if (touches_old && old_closed) || (touches_new && new_closed) {
-                    return true;
-                }
-                previous_emitted_prefix = Some(prefix);
-                previous_kept = true;
-            } else {
-                previous_kept = false;
-            }
-        }
-    }
-    false
 }
 
 fn parse_relative_git_path(field: &'static str, value: &str) -> Result<GitPath, AppError> {
@@ -2295,7 +2324,7 @@ mod tests {
             Ok(())
         }
 
-        async fn complete_squash_commit(
+        async fn complete_combined_commit(
             &self,
             _root: &RepositoryRoot,
             _message: &str,

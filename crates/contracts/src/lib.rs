@@ -4,11 +4,13 @@
 //! Domain values stay free of wire formats. These types are the screen-facing
 //! view models plus a small, stable command error shape.
 
+use std::collections::BTreeSet;
+
 use ghd_domain::{
     AheadBehind, BranchKind, BranchRef, BranchState, CombinedConflictDiff, CommitOutcome,
     CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent, DiffHunk, DiffLine,
-    DiffLineKind, FileChange, FileChangeKind, FileDiff, GitPath, RebasePause, RebasePauseKind,
-    RepositoryId, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
+    DiffLineKind, DiffLineSelection, FileChange, FileChangeKind, FileDiff, GitPath, RebasePause,
+    RebasePauseKind, RepositoryId, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +57,8 @@ pub enum RebasePauseKindView {
     Edit,
     Reword,
     Squash,
+    FixupMessage,
+    ExecFailed,
     Break,
     EmptyCommit,
     Other,
@@ -77,6 +81,8 @@ impl From<RebasePause> for RebasePauseView {
                 RebasePauseKind::Edit => RebasePauseKindView::Edit,
                 RebasePauseKind::Reword => RebasePauseKindView::Reword,
                 RebasePauseKind::Squash => RebasePauseKindView::Squash,
+                RebasePauseKind::FixupMessage => RebasePauseKindView::FixupMessage,
+                RebasePauseKind::ExecFailed => RebasePauseKindView::ExecFailed,
                 RebasePauseKind::Break => RebasePauseKindView::Break,
                 RebasePauseKind::EmptyCommit => RebasePauseKindView::EmptyCommit,
                 RebasePauseKind::Other => RebasePauseKindView::Other,
@@ -383,6 +389,73 @@ impl FileDiffView {
             }
         }
         format!("{hash:016x}")
+    }
+
+    /// Whether applying exactly these selected line changes would change an
+    /// unselected no-final-newline boundary.
+    ///
+    /// Git's line patch cannot represent one side of a boundary changing while
+    /// the other side still carries `\ No newline at end of file`. A boundary
+    /// removed by a selected change closes its side; a later kept line on that
+    /// side is unrepresentable. Callers use this both to reject the write and
+    /// to warn before requesting it. The selection order does not matter.
+    pub fn line_selection_changes_no_newline_boundary(
+        &self,
+        source_staged: bool,
+        selections: impl IntoIterator<Item = DiffLineSelection>,
+    ) -> bool {
+        let selections: BTreeSet<DiffLineSelection> = selections.into_iter().collect();
+        for (hunk_index, hunk) in self.hunks.iter().enumerate() {
+            let mut old_closed = false;
+            let mut new_closed = false;
+            let mut previous_emitted_prefix = None;
+            let mut previous_kept = false;
+            for (line_index, line) in hunk.lines.iter().enumerate() {
+                if line.kind == DiffLineKindView::Note {
+                    if previous_kept {
+                        match previous_emitted_prefix {
+                            Some(b' ') => {
+                                old_closed = true;
+                                new_closed = true;
+                            }
+                            Some(b'-') => old_closed = true,
+                            Some(b'+') => new_closed = true,
+                            _ => {}
+                        }
+                    }
+                    previous_kept = false;
+                    continue;
+                }
+                let selected = selections.contains(&DiffLineSelection {
+                    hunk_index,
+                    line_index,
+                });
+                let prefix = match (line.kind, source_staged, selected) {
+                    (DiffLineKindView::Context, _, _) => Some(b' '),
+                    (DiffLineKindView::Addition, false, true) => Some(b'+'),
+                    (DiffLineKindView::Addition, false, false) => None,
+                    (DiffLineKindView::Addition, true, true) => Some(b'-'),
+                    (DiffLineKindView::Addition, true, false) => Some(b' '),
+                    (DiffLineKindView::Deletion, false, true) => Some(b'-'),
+                    (DiffLineKindView::Deletion, false, false) => Some(b' '),
+                    (DiffLineKindView::Deletion, true, true) => Some(b'+'),
+                    (DiffLineKindView::Deletion, true, false) => None,
+                    (DiffLineKindView::Note, _, _) => None,
+                };
+                if let Some(prefix) = prefix {
+                    let touches_old = prefix == b' ' || prefix == b'-';
+                    let touches_new = prefix == b' ' || prefix == b'+';
+                    if (touches_old && old_closed) || (touches_new && new_closed) {
+                        return true;
+                    }
+                    previous_emitted_prefix = Some(prefix);
+                    previous_kept = true;
+                } else {
+                    previous_kept = false;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -716,5 +789,72 @@ mod tests {
         assert_eq!(diff_json["addedLines"], 1);
         assert_eq!(diff_json["hunks"][0]["oldCount"], 1);
         assert_eq!(diff_json["hunks"][0]["lines"][1]["newLine"], 2);
+    }
+
+    #[test]
+    fn no_newline_boundary_warning_requires_the_paired_change_and_respects_direction() {
+        let view = FileDiffView {
+            path: "boundary.txt".into(),
+            staged: false,
+            is_binary: false,
+            added_lines: 1,
+            removed_lines: 1,
+            hunks: vec![DiffHunkView {
+                old_start: 1,
+                old_count: 2,
+                new_start: 1,
+                new_count: 3,
+                section_heading: None,
+                lines: vec![
+                    DiffLineView {
+                        kind: DiffLineKindView::Context,
+                        content: "first".into(),
+                        old_line: Some(1),
+                        new_line: Some(1),
+                    },
+                    DiffLineView {
+                        kind: DiffLineKindView::Deletion,
+                        content: "second".into(),
+                        old_line: Some(2),
+                        new_line: None,
+                    },
+                    DiffLineView {
+                        kind: DiffLineKindView::Note,
+                        content: "\\ No newline at end of file".into(),
+                        old_line: None,
+                        new_line: None,
+                    },
+                    DiffLineView {
+                        kind: DiffLineKindView::Addition,
+                        content: "SECOND".into(),
+                        old_line: None,
+                        new_line: Some(2),
+                    },
+                ],
+            }],
+        };
+        let deletion = DiffLineSelection {
+            hunk_index: 0,
+            line_index: 1,
+        };
+        let addition = DiffLineSelection {
+            hunk_index: 0,
+            line_index: 3,
+        };
+
+        // Staging only the addition closes the old no-newline side first. The
+        // deletion must be included; selecting it alone is representable.
+        assert!(view.line_selection_changes_no_newline_boundary(false, [addition]));
+        assert!(!view.line_selection_changes_no_newline_boundary(false, [deletion]));
+        assert!(!view.line_selection_changes_no_newline_boundary(false, [deletion, addition]));
+        assert!(
+            !view
+                .line_selection_changes_no_newline_boundary(false, Vec::<DiffLineSelection>::new())
+        );
+
+        // Reverse-applying the staged deletion has the mirrored constraint.
+        assert!(view.line_selection_changes_no_newline_boundary(true, [deletion]));
+        assert!(!view.line_selection_changes_no_newline_boundary(true, [addition]));
+        assert!(!view.line_selection_changes_no_newline_boundary(true, [addition, deletion]));
     }
 }

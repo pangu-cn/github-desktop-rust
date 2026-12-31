@@ -68,7 +68,7 @@ HTML/CSS/JS 页面仍是原型层，继续维护 Tauri 命令、Node 工具链�
   `Desktop Rust`、`Responding=true`
 - 应用 stderr 为空
 
-后续进展（2026-12-31）：已增加 38 个 GPUI `VisualTestContext` 交互测试与真实
+后续进展（2026-12-31）：已增加 47 个 GPUI `VisualTestContext` 交互测试与真实
 临时 Git 仓库，覆盖路径输入/Enter、退格与剪贴板粘贴、分支/历史、staged/unstaged
 diff 切换、Stage/Unstage、多行提交、amend、过期提交刷新且不自动重放、禁用按钮
 守卫、空消息本地校验、Discard 的确认/取消、staged 内容保留和未跟踪文件删除，
@@ -118,26 +118,64 @@ Refresh 或写后重载时清空选择。真实仓库测试覆盖混合越界/�
 保留、取消暂存对称路径、旧指纹/越界/Context/二进制/added 拒绝、CRLF 字节保留、
 完整替换 hunk 双向行选择及 no-newline 边界拒绝；GPUI 测试覆盖行与 hunk 互斥、
 清除、Refresh 和 diff side 切换清理、跨 hunk 批量 stage/unstage 与 worktree 不变。
+逐行选择进一步支持范围与预警：普通点击切换该行并设 anchor；Shift 点击从 anchor 到
+目标行（含两端、按 hunk/line 顺序）选中其间全部新增/删除行，可跨 hunk 并支持反向，
+替换当前行选择；重复 Shift 点击移动远端端点，无 anchor（清除后）或失配时等同普通
+点击。Clear、选择 hunk、diff 装载、刷新或写后重载清空 anchor。no-final-newline
+边界判定移到 `FileDiffView::line_selection_changes_no_newline_boundary`，由桌面
+预警与 service 拒绝共用：行模式下会改写未选边界的选中集合立即显示
+`diff-no-newline-boundary-warning`，批量按钮呈禁用样式，handler 在请求前以本地
+`invalid_input` 拦截。contracts 单元覆盖方向镜像与配对条件；GPUI 测试覆盖正反向
+范围、零长度范围、无锚点回退、范围替换、所选范围只写对应行与 anchor 清除，以及
+unstaged/staged 两侧警告出现/消失、未配对本地阻断、配对后成功与 worktree 不变。
+逐行选择还支持键盘：`diff-scroll` 使用独立 `FocusHandle` 与 `DiffLineSelection`
+key context，点击行/滚动区聚焦；`diff_scroll_handle: ScrollHandle` 跟踪改为
+flex-col 直接包含的行（保留鼠标滚轮）。聚焦时 Up/Down 在可选增删行间单选移动（首尾
+clamp；无 anchor 时 Down 选首条、Up 选末条），Shift+Up/Down 从固定 anchor 到新活动
+端点扩展/收缩，Ctrl/Cmd+A 选中当前 diff side 的全部增删行并清空 hunk 选择
+（anchor=首条、focus=末条）；目标行经 `ScrollHandle::scroll_to_item` 滚入视口。
+Clear、选 hunk、diff 装载、刷新或写后重载清空 anchor 与 focus 并重置滚动 offset；
+按键只在 `DiffLineSelection` 上下文生效。GPUI 测试用 120 条可选中行的溢出 diff 覆盖
+鼠标滚轮回退、单选/clamp、Shift 扩展/收缩、Ctrl+A、自动滚动、清除后无锚点 Down、
+Shift 点击后键盘续扩与结束时 index 未变化。
+Tab/Shift+Tab 经 `FocusNext`/`FocusPrevious` 动作与 `window.focus_next/prev` 遍历：所有
+`Editor::over` 与 diff 的显式 FocusHandle 在创建时设 `tab_stop(true)`，以渲染插入顺序
+排序；正常视图覆盖路径→分支名→diff→提交信息并回绕，冲突/rebase 消息/Exec 输入在可见
+时加入。`diff-scroll` 有 1px `BORDER` 常驻边框，聚焦时变为 `ACCENT`。基础 a11y：文本
+输入 `TextInput`/`MultilineTextInput` role+label；diff `Group` + `aria_label` + 动态
+说明（键盘用法与已选变更行数）；行复选框 `CheckBox` + Added/Removed line label +
+`aria_toggled`；活动行 `aria_active_descendant`。GPUI 测试覆盖正向/反向 Tab 与输入落点、
+焦点回归 diff、a11y 树 role/label/toggled/active descendant/gpui_focus。其他按钮/文件/
+分支/历史行尚无完整键盘激活/role，真实读屏器未验证。
 新增应用内交互式 rebase todo 编辑器：从 Branches 面板的 **Edit todo...** 打开，
 读取 `target..HEAD` 最旧→最新最多 50 条线性提交；每行可循环
-Pick/Reword/Edit/Squash/Fixup/Drop 并用 Up/Down 重排，Cancel 不发 Git，Start 重新校验
-OID 集合、线性历史和 Fixup/Squash 前置条件后，经 `GIT_SEQUENCE_EDITOR` 注入临时
+Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec 并用 Up/Down 重排，Cancel 不发 Git，Start 重新校验
+OID 集合、线性历史和 Fixup/Squash/Fixup -c 前置条件后，经 `GIT_SEQUENCE_EDITOR` 注入临时
 `action oid` 计划执行 `git rebase --interactive --reapply-cherry-picks --empty=...`。
-Reword 与 Squash 暂停复用同一消息编辑草稿：Reword 用 `--amend --only` 只改消息，
-Squash 用 `git commit --amend --cleanup=strip --file -` 把 staged 的结果和编辑后的
-组合消息并入上一提交并保留第一提交作者，连续 squash 由 Git 分组为一次暂停；
-Continue/Skip/Keep 依据剩余 todo 继续暂停在 Reword 或 Squash；
-merge/非线性/>50/OID 缺失或重复/首条 Fixup 或 Squash 被拒。真实仓库测试覆盖计划与
-非法计划、重排+Drop、Fixup、Reword→Edit→Reword、Squash 分隔组/连续组与冲突解决后
-的消息暂停、empty Keep/Stop；GPUI 测试覆盖编辑器打开/取消、动作循环含 Squash、
-本地校验、重排、启动、Reword/Edit 暂停链与 Squash 消息编辑完成。
-`cargo test --workspace` 共 148 个测试通过（38 个 GPUI、infra 单元 23 个、真实仓库集成 69 个），fmt/clippy 通过。测试使用 GPUI 模拟
+Reword、Squash 与 Fixup -c 暂停复用同一消息编辑草稿：Reword 用 `--amend --only`
+只改消息，Squash 用 `git commit --amend --cleanup=strip --file -` 把 staged 的结果和
+编辑后的组合消息并入上一提交并保留第一提交作者，连续 squash 由 Git 分组为一次
+暂停；Fixup -c 用同一 amend 提交 staged 的 fixup 结果，预填消息以当前 fixup 提交
+消息为基础并把上一提交消息注释掉，保留上一提交作者；
+Continue/Skip/Keep 依据剩余 todo 继续暂停在 Reword、Squash 或 FixupMessage；Break 动作表示
+`pick <oid>` 后追加独立 `break`，重放所选提交后暂停，Continue 继续下一条，末条
+Break 在 Continue 时完成分支；merge/非线性/>50/OID 缺失或重复/首条 Fixup、Squash
+或 Fixup -c 被拒。Exec 动作输出 `pick <oid>` 加独立 `exec <command>`，每行使用
+keyed 单行命令输入（plan_id + commit_oid），命令非空、单行、仅能出现在 Exec 动作；
+Start 时经 Git 的 shell 以用户权限执行（不沙箱）。exec 失败暂停为 ExecFailed（横幅
+显示失败命令），Continue 从下一条继续且不重跑，Skip 隐藏。真实仓库测试覆盖计划与非法计划、重排+Drop、Fixup、
+Reword→Edit→Reword、Squash 分隔组/连续组与冲突解决后的消息暂停、Fixup -c 分隔组
+与冲突解决后的消息暂停、todo Break 中间/末尾暂停、Exec 成功/失败与命令校验、
+empty Keep/Stop；GPUI 测试覆盖编辑器打开/取消、动作循环含 Squash、Fixup -c、
+Break 与 Exec、本地校验、重排（含 keyed Exec 输入随行移动）、启动、Reword/Edit
+暂停链、Squash 与 Fixup -c 消息编辑完成、todo Break 继续与 Exec 成功/失败。
+`cargo test --workspace` 共 164 个测试通过（47 个 GPUI、contracts 单元 4 个、infra 单元 23 个、真实仓库集成 75 个），fmt/clippy 通过。测试使用 GPUI 模拟
 平台，不启动系统窗口；真实桌面进程的交互自动化与真实中文 IME 组合输入仍未验证。
 
 尚未完成：
 
 - 真实桌面进程（非模拟平台）的交互自动化与真实 IME 输入验证
 - 可选文本选区、复制/剪切、撤销/重做等完整编辑器能力
-- todo 编辑器的 break/exec/label/reset 等更多指令与自定义 fixup 消息
-- 逐行选择的范围/反向选择与 no-newline 边界预提示
+- todo 编辑器的 label/reset 等更多指令
+- 全应用按钮、文件/分支/历史行的键盘激活与真实屏幕阅读器验证
 - 任何发布打包与系统集成

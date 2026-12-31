@@ -12,8 +12,9 @@ use ghd_contracts::{
 use ghd_domain::{DiffLineSelection, RebaseEmptyMode, RebaseTodoAction, RebaseTodoInstruction};
 use ghd_infra::GitCliEngine;
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, Entity, KeyBinding, Render, StyleRefinement,
-    Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, KeyBinding,
+    Render, ScrollHandle, StyleRefinement, Subscription, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -25,6 +26,25 @@ actions!(
     ghd_text_input,
     [Backspace, Delete, Left, Right, Home, End, Enter, Paste]
 );
+
+actions!(
+    ghd_diff_selection,
+    [
+        DiffLinePrevious,
+        DiffLineNext,
+        DiffLineExtendPrevious,
+        DiffLineExtendNext,
+        DiffLineSelectAll
+    ]
+);
+
+actions!(ghd_focus, [FocusNext, FocusPrevious]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffLineDirection {
+    Previous,
+    Next,
+}
 
 const BG: u32 = 0x0d1117;
 const PANEL: u32 = 0x131a24;
@@ -121,6 +141,10 @@ struct DesktopApp {
     diff: Option<FileDiffView>,
     selected_hunks: BTreeSet<usize>,
     selected_lines: BTreeSet<DiffLineSelection>,
+    line_selection_anchor: Option<DiffLineSelection>,
+    line_selection_focus: Option<DiffLineSelection>,
+    diff_keyboard_focus: FocusHandle,
+    diff_scroll_handle: ScrollHandle,
     conflict: Option<ConflictDetailsView>,
     conflict_show_combined_diff: bool,
     diff_staged: Option<bool>,
@@ -168,6 +192,7 @@ struct RebaseTodoRow {
     commit_oid: String,
     subject: String,
     action: RebaseTodoAction,
+    exec_command: Entity<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +201,7 @@ struct RebaseTodoEditorState {
     target_full_name: String,
     target_name: String,
     base_revision: u32,
+    plan_id: u64,
     rows: Vec<RebaseTodoRow>,
 }
 
@@ -248,6 +274,7 @@ impl DesktopApp {
         let branch_name_value = cx.new(|_| String::new());
         let conflict_editor_value = cx.new(|_| String::new());
         let reword_message_value = cx.new(|_| String::new());
+        let diff_keyboard_focus = cx.focus_handle().tab_stop(true);
         let conflict_editor_subscription = cx.observe(&conflict_editor_value, |this, value, cx| {
             if this
                 .pending_conflict_save
@@ -295,6 +322,10 @@ impl DesktopApp {
             diff: None,
             selected_hunks: BTreeSet::new(),
             selected_lines: BTreeSet::new(),
+            line_selection_anchor: None,
+            line_selection_focus: None,
+            diff_keyboard_focus,
+            diff_scroll_handle: ScrollHandle::default(),
             conflict: None,
             conflict_show_combined_diff: false,
             diff_staged: None,
@@ -980,6 +1011,8 @@ impl DesktopApp {
         } else {
             false
         };
+        self.line_selection_anchor = None;
+        self.line_selection_focus = None;
         let count = self.selected_hunks.len();
         self.status_message = if count == 0 {
             format!("No hunks selected for {path}.")
@@ -1049,6 +1082,10 @@ impl DesktopApp {
         } else {
             false
         };
+        // A normal click starts a new range anchor even if it just toggled the
+        // line off; shift-click always extends from the most recent plain click.
+        self.line_selection_anchor = Some(selection);
+        self.line_selection_focus = Some(selection);
         let count = self.selected_lines.len();
         self.status_message = if count == 0 {
             format!("No diff lines selected for {path}.")
@@ -1060,12 +1097,231 @@ impl DesktopApp {
         cx.notify();
     }
 
+    fn extend_line_selection(
+        &mut self,
+        hunk_index: usize,
+        line_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.is_binary {
+            return;
+        }
+        if if diff.staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        let Some(anchor) = self.line_selection_anchor else {
+            // Without a plain-click anchor, Shift-click behaves like clicking
+            // the line normally and establishes the first anchor.
+            self.toggle_line_selection(hunk_index, line_index, cx);
+            return;
+        };
+        let target = DiffLineSelection {
+            hunk_index,
+            line_index,
+        };
+        let selectable = |selection: DiffLineSelection| {
+            diff.hunks
+                .get(selection.hunk_index)
+                .and_then(|hunk| hunk.lines.get(selection.line_index))
+                .is_some_and(|line| {
+                    matches!(
+                        line.kind,
+                        DiffLineKindView::Addition | DiffLineKindView::Deletion
+                    )
+                })
+        };
+        if !selectable(anchor) || !selectable(target) {
+            // A stale anchor behaves like starting over at the clicked line.
+            self.line_selection_anchor = None;
+            self.line_selection_focus = None;
+            self.toggle_line_selection(hunk_index, line_index, cx);
+            return;
+        }
+        let (low, high) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        let range = selectable_diff_lines_in(diff)
+            .into_iter()
+            .filter(|selection| *selection >= low && *selection <= high)
+            .collect::<Vec<_>>();
+        self.selected_hunks.clear();
+        self.selected_lines = range.iter().copied().collect();
+        self.line_selection_focus = Some(target);
+        let count = range.len();
+        self.status_message = format!(
+            "{count} line(s) selected in {path}. Shift-click another line to move the range endpoint in either direction."
+        );
+        cx.notify();
+    }
+
+    /// All lines that can be selected by keyboard in the current diff, in
+    /// display order. `None` means this diff side cannot stage line changes or
+    /// a write is in progress.
+    fn selectable_diff_lines(&self) -> Option<Vec<DiffLineSelection>> {
+        if self.working {
+            return None;
+        }
+        let repository = self.repository.as_ref()?;
+        let path = self.selected_file.as_deref()?;
+        let file = repository.files.iter().find(|file| file.path == path)?;
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return None;
+        }
+        let diff = self.diff.as_ref()?;
+        if diff.path.as_str() != path || diff.is_binary {
+            return None;
+        }
+        if if diff.staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return None;
+        }
+        Some(selectable_diff_lines_in(diff))
+    }
+
+    fn move_diff_line_selection(
+        &mut self,
+        direction: DiffLineDirection,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selectable) = self.selectable_diff_lines() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (selectable.first().copied(), selectable.last().copied())
+        else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let valid = |selection: DiffLineSelection| selectable.binary_search(&selection).is_ok();
+        let current = self
+            .line_selection_focus
+            .filter(|selection| valid(*selection))
+            .or_else(|| {
+                self.line_selection_anchor
+                    .filter(|selection| valid(*selection))
+            });
+        let target = match current {
+            Some(current) => {
+                let index = selectable
+                    .binary_search(&current)
+                    .expect("the current line was validated against this diff");
+                match direction {
+                    DiffLineDirection::Previous => selectable[index.saturating_sub(1)],
+                    DiffLineDirection::Next => selectable[(index + 1).min(selectable.len() - 1)],
+                }
+            }
+            None => match direction {
+                DiffLineDirection::Previous => last,
+                DiffLineDirection::Next => first,
+            },
+        };
+        let anchor = if extend {
+            self.line_selection_anchor
+                .filter(|selection| valid(*selection))
+                .unwrap_or(target)
+        } else {
+            target
+        };
+        let range = if extend {
+            let (low, high) = if anchor <= target {
+                (anchor, target)
+            } else {
+                (target, anchor)
+            };
+            selectable
+                .iter()
+                .copied()
+                .filter(|selection| *selection >= low && *selection <= high)
+                .collect::<Vec<_>>()
+        } else {
+            vec![target]
+        };
+        let count = range.len();
+        let scroll_index = self
+            .diff
+            .as_ref()
+            .and_then(|diff| diff_line_scroll_index(diff, target));
+        self.selected_hunks.clear();
+        self.selected_lines = range.into_iter().collect();
+        self.line_selection_anchor = Some(anchor);
+        self.line_selection_focus = Some(target);
+        self.status_message = format!(
+            "{count} line(s) selected in {path}. Up/Down moves; Shift+Up/Down extends or shrinks the range from the anchor; Ctrl/Cmd+A selects all changed lines."
+        );
+        if let Some(index) = scroll_index {
+            self.diff_scroll_handle.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
+    fn select_all_diff_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(selectable) = self.selectable_diff_lines() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (selectable.first().copied(), selectable.last().copied())
+        else {
+            self.status_message = format!("No changed lines can be selected in {path}.");
+            cx.notify();
+            return;
+        };
+        let scroll_index = self
+            .diff
+            .as_ref()
+            .and_then(|diff| diff_line_scroll_index(diff, last));
+        self.selected_hunks.clear();
+        self.selected_lines = selectable.iter().copied().collect();
+        self.line_selection_anchor = Some(first);
+        self.line_selection_focus = Some(last);
+        let count = self.selected_lines.len();
+        self.status_message = format!(
+            "{count} line(s) selected in {path}. Shift+Up shrinks from the end; Shift+Down re-extends; click a line to start a new anchor."
+        );
+        if let Some(index) = scroll_index {
+            self.diff_scroll_handle.scroll_to_item(index);
+        }
+        cx.notify();
+    }
+
     fn clear_diff_selection(&mut self, cx: &mut Context<Self>) {
         if self.working || (self.selected_hunks.is_empty() && self.selected_lines.is_empty()) {
             return;
         }
         self.selected_hunks.clear();
         self.selected_lines.clear();
+        self.line_selection_anchor = None;
+        self.line_selection_focus = None;
         self.status_message = "Diff selection cleared.".into();
         cx.notify();
     }
@@ -1193,6 +1449,19 @@ impl DesktopApp {
                     })
             })
         {
+            return;
+        }
+        if diff.line_selection_changes_no_newline_boundary(
+            diff.staged,
+            self.selected_lines.iter().copied(),
+        ) {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "this line selection changes an unselected no-final-newline boundary; include the paired change on that boundary or select the whole hunk",
+                "Select the other changed line on that no-final-newline boundary, or clear this selection and use the whole-hunk action.",
+            ));
+            self.status_message = "This line selection cannot be applied alone because it changes an unselected no-final-newline boundary. Include the paired change or select the whole hunk.".into();
+            cx.notify();
             return;
         }
         let line_selections: Vec<DiffLineSelection> = self.selected_lines.iter().copied().collect();
@@ -1631,6 +1900,7 @@ impl DesktopApp {
                                 commit_oid: commit.oid,
                                 subject: commit.subject,
                                 action: RebaseTodoAction::Pick,
+                                exec_command: cx.new(|_| String::new()),
                             })
                             .collect();
                         this.rebase_todo_editor = Some(RebaseTodoEditorState {
@@ -1638,6 +1908,7 @@ impl DesktopApp {
                             target_full_name: full_name.clone(),
                             target_name: target_name.clone(),
                             base_revision: repository.revision,
+                            plan_id: generation,
                             rows,
                         });
                         this.error = None;
@@ -1738,7 +2009,7 @@ impl DesktopApp {
             cx.notify();
             return;
         }
-        if let Some(message) = rebase_todo_local_error(&editor.rows) {
+        if let Some(message) = rebase_todo_local_error(&editor.rows, cx) {
             self.error = Some(UiError::local(
                 "invalid_input",
                 message.clone(),
@@ -1759,6 +2030,10 @@ impl DesktopApp {
             .map(|row| RebaseTodoInstruction {
                 commit_oid: row.commit_oid.clone(),
                 action: row.action,
+                exec_command: row
+                    .action
+                    .needs_exec_command()
+                    .then(|| row.exec_command.read(cx).trim().to_owned()),
             })
             .collect::<Vec<_>>();
         self.rebase_todo_editor = None;
@@ -2306,7 +2581,9 @@ impl DesktopApp {
             repository.rebase_pause.as_ref().and_then(|pause| {
                 matches!(
                     pause.kind,
-                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                    RebasePauseKindView::Reword
+                        | RebasePauseKindView::Squash
+                        | RebasePauseKindView::FixupMessage
                 )
                 .then_some(pause.kind)
             })
@@ -2317,6 +2594,7 @@ impl DesktopApp {
             let message_label = match kind {
                 RebasePauseKindView::Reword => "Reword",
                 RebasePauseKindView::Squash => "Squash",
+                RebasePauseKindView::FixupMessage => "Fixup -c",
                 _ => unreachable!("only message-edit pauses reach this branch"),
             };
             let message = self.reword_message_value.read(cx).trim().to_owned();
@@ -2349,6 +2627,11 @@ impl DesktopApp {
                 "Could not apply the squash message".to_owned(),
                 "Squash message applied; the rebase continued.".to_owned(),
             ),
+            Some(RebasePauseKindView::FixupMessage) => (
+                "Applying the fixup -c message and continuing...".to_owned(),
+                "Could not apply the fixup -c message".to_owned(),
+                "Fixup message applied; the rebase continued.".to_owned(),
+            ),
             _ => (
                 format!("Continuing {label}..."),
                 format!("Could not continue {label}"),
@@ -2368,6 +2651,11 @@ impl DesktopApp {
                         .squash_paused_commit(&repository_id, revision, &message)
                         .await
                 }
+                (Some(RebasePauseKindView::FixupMessage), Some(message)) => {
+                    service
+                        .fixup_message_paused_commit(&repository_id, revision, &message)
+                        .await
+                }
                 _ => service.continue_operation(&repository_id, revision).await,
             };
             result.map(|repository| {
@@ -2381,6 +2669,10 @@ impl DesktopApp {
                         }
                         Some(RebasePauseKindView::Squash) => {
                             "Squash message applied; review the operation banner for the next step."
+                                .to_owned()
+                        }
+                        Some(RebasePauseKindView::FixupMessage) => {
+                            "Fixup message applied; review the operation banner for the next step."
                                 .to_owned()
                         }
                         _ => "Rebase paused; review the operation banner to continue or abort."
@@ -2807,7 +3099,9 @@ impl DesktopApp {
             view.rebase_pause.as_ref().and_then(|pause| {
                 if !matches!(
                     pause.kind,
-                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                    RebasePauseKindView::Reword
+                        | RebasePauseKindView::Squash
+                        | RebasePauseKindView::FixupMessage
                 ) {
                     return None;
                 }
@@ -2976,6 +3270,10 @@ impl DesktopApp {
     fn load_selected_diff(&mut self, cx: &mut Context<Self>) {
         self.selected_hunks.clear();
         self.selected_lines.clear();
+        self.line_selection_anchor = None;
+        self.line_selection_focus = None;
+        self.diff_scroll_handle
+            .set_offset(gpui::point(px(0.), px(0.)));
         let generation = self.diff_generation.wrapping_add(1);
         self.diff_generation = generation;
         let Some(repository) = self.repository.as_ref() else {
@@ -3164,15 +3462,34 @@ fn rebase_empty_mode_confirmation(mode: RebaseEmptyMode) -> &'static str {
     }
 }
 
-fn rebase_todo_local_error(rows: &[RebaseTodoRow]) -> Option<String> {
+fn rebase_todo_local_error(rows: &[RebaseTodoRow], cx: &App) -> Option<String> {
     if rows.is_empty() {
         return Some("There are no commits to replay in this interactive rebase plan.".into());
     }
     let mut has_preceding_commit = false;
     for (index, row) in rows.iter().enumerate() {
+        if row.action.needs_exec_command() {
+            let command = row.exec_command.read(cx).trim().to_owned();
+            if command.is_empty() {
+                return Some(format!(
+                    "Exec at position {} needs a shell command.",
+                    index + 1
+                ));
+            }
+            if command.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
+                return Some(format!(
+                    "Exec at position {} must be a single-line shell command.",
+                    index + 1
+                ));
+            }
+            has_preceding_commit = true;
+            continue;
+        }
         match row.action {
             RebaseTodoAction::Drop => {}
-            RebaseTodoAction::Fixup | RebaseTodoAction::Squash => {
+            RebaseTodoAction::Fixup
+            | RebaseTodoAction::Squash
+            | RebaseTodoAction::FixupWithMessage => {
                 if !has_preceding_commit {
                     return Some(format!(
                         "{} at position {} must follow a commit that is kept, not dropped.",
@@ -3181,9 +3498,11 @@ fn rebase_todo_local_error(rows: &[RebaseTodoRow]) -> Option<String> {
                     ));
                 }
             }
-            RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
-                has_preceding_commit = true;
-            }
+            RebaseTodoAction::Pick
+            | RebaseTodoAction::Reword
+            | RebaseTodoAction::Edit
+            | RebaseTodoAction::PickAndBreak => has_preceding_commit = true,
+            RebaseTodoAction::PickAndExec => unreachable!("exec commands were validated above"),
         }
     }
     None
@@ -3195,6 +3514,8 @@ fn rebase_pause_allows_skip(kind: RebasePauseKindView) -> bool {
         RebasePauseKindView::Edit
             | RebasePauseKindView::Reword
             | RebasePauseKindView::Squash
+            | RebasePauseKindView::FixupMessage
+            | RebasePauseKindView::ExecFailed
             | RebasePauseKindView::Break
     )
 }
@@ -3205,6 +3526,8 @@ fn rebase_pause_slug(kind: RebasePauseKindView) -> &'static str {
         RebasePauseKindView::Edit => "edit",
         RebasePauseKindView::Reword => "reword",
         RebasePauseKindView::Squash => "squash",
+        RebasePauseKindView::FixupMessage => "fixup-message",
+        RebasePauseKindView::ExecFailed => "exec-failed",
         RebasePauseKindView::Break => "break",
         RebasePauseKindView::EmptyCommit => "empty-commit",
         RebasePauseKindView::Other => "other",
@@ -3217,6 +3540,8 @@ fn rebase_pause_chip(kind: RebasePauseKindView) -> Option<&'static str> {
         RebasePauseKindView::Edit => Some("Paused for edit"),
         RebasePauseKindView::Reword => Some("Paused for reword"),
         RebasePauseKindView::Squash => Some("Paused for squash"),
+        RebasePauseKindView::FixupMessage => Some("Paused for fixup message"),
+        RebasePauseKindView::ExecFailed => Some("Exec command failed"),
         RebasePauseKindView::Break => Some("Paused at break"),
         RebasePauseKindView::EmptyCommit => Some("Empty commit stopped"),
         RebasePauseKindView::Other => None,
@@ -3505,6 +3830,8 @@ impl DesktopApp {
             .debug_selector(|| "repository-path-input".into())
             .key_context("TextInput")
             .track_focus(&path_focus)
+            .role(gpui::Role::TextInput)
+            .aria_label("Repository path")
             .map(standard_actions(path_editor.clone()))
             .on_action(cx.listener(|this, _: &Enter, _, cx| this.open_repository(cx)))
             .flex_1()
@@ -3635,6 +3962,7 @@ impl DesktopApp {
     fn render_rebase_todo_editor(
         &self,
         editor: &RebaseTodoEditorState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = self
@@ -3654,6 +3982,9 @@ impl DesktopApp {
                 RebaseTodoAction::Squash => (0xc9a6ff, 0x241b36, 0x6e55a0),
                 RebaseTodoAction::Drop => (RED, 0x2a1518, 0x5b2a2f),
                 RebaseTodoAction::Fixup => (0xc9d1d9, 0x1c2430, BORDER),
+                RebaseTodoAction::FixupWithMessage => (0xa9c4dc, 0x1b2a35, 0x45627a),
+                RebaseTodoAction::PickAndBreak => (0x7cc7ff, 0x132a33, 0x2f6f80),
+                RebaseTodoAction::PickAndExec => (0xffb86c, 0x2d2118, 0x76512c),
             };
             let action_id = format!("rebase-todo-action-{index}");
             let action_debug = action_id.clone();
@@ -3668,6 +3999,91 @@ impl DesktopApp {
             } else {
                 PANEL
             };
+            let exec_editor = if action.needs_exec_command() {
+                Some(window.use_keyed_state(
+                    ElementId::Name(
+                        format!("rebase-todo-exec-{}-{}", editor.plan_id, row.commit_oid).into(),
+                    ),
+                    cx,
+                    |window, cx| {
+                        Editor::over(
+                            row.exec_command.clone(),
+                            true,
+                            "Shell command (run by Git after this commit)",
+                            window,
+                            cx,
+                        )
+                    },
+                ))
+            } else {
+                None
+            };
+            let mut subject_column = div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(rgb(if action == RebaseTodoAction::Drop {
+                            MUTED
+                        } else {
+                            TEXT
+                        }))
+                        .child(row.subject.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.))
+                        .text_color(rgb(MUTED))
+                        .child(short_oid(&row.commit_oid)),
+                );
+            if let Some(exec_editor) = exec_editor {
+                let focus_handle = exec_editor.read(cx).focus_handle.clone();
+                let focused = focus_handle.is_focused(window);
+                let input_id = format!("rebase-todo-exec-input-{index}");
+                let input_debug = input_id.clone();
+                subject_column = subject_column.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(9.))
+                                .text_color(rgb(MUTED))
+                                .whitespace_normal()
+                                .child("SHELL COMMAND (run after this commit via Git's shell)"),
+                        )
+                        .child(
+                            div()
+                                .id(input_id)
+                                .debug_selector(move || input_debug.clone())
+                                .key_context("TextInput")
+                                .track_focus(&focus_handle)
+                                .role(gpui::Role::TextInput)
+                                .aria_label("Shell command")
+                                .map(standard_actions(exec_editor.clone()))
+                                .w_full()
+                                .h(px(28.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(if focused { ACCENT } else { BORDER }))
+                                .bg(rgb(INPUT_BG))
+                                .cursor(CursorStyle::IBeam)
+                                .line_height(px(18.))
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT))
+                                .child(exec_editor.cached(StyleRefinement::default().size_full())),
+                        ),
+                );
+            }
             rows.push(
                 div()
                     .id(("rebase-todo-row", index))
@@ -3713,31 +4129,7 @@ impl DesktopApp {
                             }))
                             .child(action.label()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(if action == RebaseTodoAction::Drop {
-                                        MUTED
-                                    } else {
-                                        TEXT
-                                    }))
-                                    .child(row.subject.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .text_color(rgb(MUTED))
-                                    .child(short_oid(&row.commit_oid)),
-                            ),
-                    )
+                    .child(subject_column)
                     .child(
                         div()
                             .id(up_id)
@@ -3883,7 +4275,7 @@ impl DesktopApp {
                             .text_size(px(12.))
                             .text_color(rgb(0xc9d1d9))
                             .whitespace_normal()
-                            .child("Actions: Pick replays a commit · Reword replays then asks for a new message in the rebase banner · Edit stops after replaying so you can edit and amend with Git or your own editor, then Continue · Squash folds into the previous commit and asks for a combined message · Drop omits it · Fixup folds into the previous commit and discards its message. Click an action badge to cycle it; Up/Down reorders."),
+                            .child("Actions: Pick replays a commit · Reword replays then asks for a new message in the rebase banner · Edit stops after replaying so you can edit and amend with Git or your own editor, then Continue · Squash folds into the previous commit and asks for a combined message · Fixup folds into the previous commit and discards its message · Fixup -c folds into the previous commit and asks for its message to be edited · Drop omits it · Break replays the commit then pauses before the next instruction · Exec replays the commit then runs the shell command below using Git's shell. Click an action badge to cycle it; Up/Down reorders."),
                     )
                     .child(
                         div()
@@ -3891,7 +4283,7 @@ impl DesktopApp {
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .whitespace_normal()
-                            .child("Reword and Squash pause for the message editor in the rebase banner. Start applies the plan with the selected empty-commit mode; Cancel leaves HEAD, the index, and the worktree unchanged."),
+                            .child("Reword, Squash, and Fixup -c pause for the message editor in the rebase banner; Break pauses after replaying the selected commit so you can inspect before Continue. Exec runs the command only when you start, with your user permissions through Git's shell; commands must be non-empty single lines. Start applies the plan with the selected empty-commit mode; Cancel leaves HEAD, the index, and the worktree unchanged."),
                     )
                     .child(list)
                     .child(
@@ -4122,6 +4514,8 @@ impl DesktopApp {
             .debug_selector(|| "branch-name-input".into())
             .key_context("TextInput")
             .track_focus(&branch_focus)
+            .role(gpui::Role::TextInput)
+            .aria_label("New branch name")
             .map(standard_actions(branch_editor.clone()))
             .on_action(cx.listener(|this, _: &Enter, _, cx| this.request_create_branch(cx)))
             .flex_1()
@@ -5560,6 +5954,11 @@ impl DesktopApp {
                 let hunk_action_enabled = !self.working && hunk_action_supported;
                 let hunk_count = self.selected_hunks.len();
                 let line_count = self.selected_lines.len();
+                let boundary_warning = line_count > 0
+                    && diff.line_selection_changes_no_newline_boundary(
+                        source_staged,
+                        self.selected_lines.iter().copied(),
+                    );
                 for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
                     let heading = hunk.section_heading.as_deref().unwrap_or("");
                     let hunk_selected = self.selected_hunks.contains(&hunk_index);
@@ -5668,10 +6067,12 @@ impl DesktopApp {
                             DiffLineKindView::Deletion => ("-", 0xffdcd7, 0x37171c),
                             DiffLineKindView::Note => ("", MUTED, PANEL),
                         };
-                        let line_selected = self.selected_lines.contains(&DiffLineSelection {
+                        let line_selection = DiffLineSelection {
                             hunk_index,
                             line_index,
-                        });
+                        };
+                        let line_selected = self.selected_lines.contains(&line_selection);
+                        let line_active = self.line_selection_focus == Some(line_selection);
                         let mut row = div()
                             .w_full()
                             .flex_none()
@@ -5696,6 +6097,24 @@ impl DesktopApp {
                                     div()
                                         .id(select_id)
                                         .debug_selector(move || select_debug.clone())
+                                        .role(gpui::Role::CheckBox)
+                                        .aria_label(format!(
+                                            "{} line: {}",
+                                            if line.kind == DiffLineKindView::Deletion {
+                                                "Removed"
+                                            } else {
+                                                "Added"
+                                            },
+                                            line.content
+                                        ))
+                                        .aria_toggled(if line_selected {
+                                            gpui::Toggled::True
+                                        } else {
+                                            gpui::Toggled::False
+                                        })
+                                        .when(line_active, |element| {
+                                            element.aria_active_descendant()
+                                        })
                                         .flex_none()
                                         .size(px(14.))
                                         .rounded(px(3.))
@@ -5714,9 +6133,19 @@ impl DesktopApp {
                                         .when(hunk_action_enabled, |element| {
                                             element.cursor(CursorStyle::PointingHand)
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_line_selection(hunk_index, line_index, cx);
-                                        }))
+                                        .on_click(cx.listener(
+                                            move |this, event: &gpui::ClickEvent, _, cx| {
+                                                if event.modifiers().shift {
+                                                    this.extend_line_selection(
+                                                        hunk_index, line_index, cx,
+                                                    );
+                                                } else {
+                                                    this.toggle_line_selection(
+                                                        hunk_index, line_index, cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
                                         .child(if line_selected { "✓" } else { "" }),
                                 );
                             } else {
@@ -5764,7 +6193,7 @@ impl DesktopApp {
                     } else {
                         format!("{count} hunk(s) selected")
                     };
-                    let enabled = !self.working;
+                    let enabled = !self.working && !boundary_warning;
                     body_children.push(
                         div()
                             .w_full()
@@ -5780,9 +6209,35 @@ impl DesktopApp {
                             .bg(rgb(0x13233a))
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(ACCENT))
-                                    .child(summary),
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(ACCENT))
+                                            .child(summary),
+                                    )
+                                    .when(line_mode, |element| {
+                                        element.child(
+                                            div()
+                                                .text_size(px(9.))
+                                                .text_color(rgb(MUTED))
+                                                .child("Shift-click another changed line, or focus the diff and use Shift+Up/Down, to select the inclusive range from the anchor in either direction. Up/Down moves one line; Ctrl/Cmd+A selects all changed lines."),
+                                        )
+                                    })
+                                    .when(boundary_warning, |element| {
+                                        element.child(
+                                            div()
+                                                .id("diff-no-newline-boundary-warning")
+                                                .debug_selector(|| "diff-no-newline-boundary-warning".into())
+                                                .text_size(px(10.))
+                                                .text_color(rgb(AMBER))
+                                                .child("No-final-newline boundary: include the paired change on that boundary or select the whole hunk. This range cannot be applied alone."),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -5842,10 +6297,48 @@ impl DesktopApp {
                     div()
                         .id("diff-scroll")
                         .debug_selector(|| "diff-scroll".into())
+                        .role(gpui::Role::Group)
+                        .aria_label(format!("Diff for {}", diff.path))
+                        .aria_description(if hunk_action_supported {
+                            format!(
+                                "{}{}",
+                                if line_count > 0 {
+                                    format!("Selected changed lines: {line_count}. ")
+                                } else {
+                                    String::new()
+                                },
+                                "Press Tab or Shift plus Tab to move between controls. Use Up and Down to move between changed lines, Shift plus Up or Down to extend or shrink the selection, and Control or Command plus A to select all changed lines."
+                            )
+                        } else {
+                            "Changed-line selection is not available for this diff.".to_owned()
+                        })
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .focus(|style| style.border_color(rgb(ACCENT)))
+                        .key_context("DiffLineSelection")
+                        .track_focus(&self.diff_keyboard_focus)
+                        .track_scroll(&self.diff_scroll_handle)
+                        .on_action(cx.listener(|this, _: &DiffLinePrevious, _, cx| {
+                            this.move_diff_line_selection(DiffLineDirection::Previous, false, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &DiffLineNext, _, cx| {
+                            this.move_diff_line_selection(DiffLineDirection::Next, false, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &DiffLineExtendPrevious, _, cx| {
+                            this.move_diff_line_selection(DiffLineDirection::Previous, true, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &DiffLineExtendNext, _, cx| {
+                            this.move_diff_line_selection(DiffLineDirection::Next, true, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &DiffLineSelectAll, _, cx| {
+                            this.select_all_diff_lines(cx)
+                        }))
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_scroll()
-                        .child(div().flex().flex_col().min_w_full().children(lines))
+                        .flex()
+                        .flex_col()
+                        .children(lines)
                         .into_any_element(),
                 );
             }
@@ -6026,6 +6519,8 @@ impl DesktopApp {
             .debug_selector(|| "conflict-editor-input".into())
             .key_context("TextInput")
             .track_focus(&editor_focus)
+            .role(gpui::Role::MultilineTextInput)
+            .aria_label("Conflict editor")
             .map(standard_actions(editor.clone()))
             .on_action({
                 let editor = editor.clone();
@@ -6498,6 +6993,8 @@ impl DesktopApp {
             .debug_selector(|| "commit-message-input".into())
             .key_context("TextInput")
             .track_focus(&message_focus)
+            .role(gpui::Role::MultilineTextInput)
+            .aria_label("Commit message")
             .map(standard_actions(message_editor.clone()))
             .on_action({
                 let editor = message_editor.clone();
@@ -6750,8 +7247,27 @@ impl DesktopApp {
                         "Rebase is paused at a squash step for {commit}; its changes are staged and Git's combined-message editor did not finish. Edit the prepared message below and select Apply message & continue to fold the staged changes into the previous commit with that message (the first commit's author is preserved) and resume. Lines starting with # are removed. Skip is hidden at squash stops because Git's --skip does not drop this commit."
                     )
                 }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::FixupMessage)) => {
+                    let commit = rebase_pause
+                        .and_then(|pause| pause.commit_oid.as_deref())
+                        .map(short_oid)
+                        .map(|oid| format!("commit {oid}"))
+                        .unwrap_or_else(|| "the current commit".to_owned());
+                    format!(
+                        "Rebase is paused at a fixup -c step for {commit}; its changes are staged and Git's message editor did not finish. The editor below starts with Git's prepared message for this commit (the previous commit's message is commented out). Edit it and select Apply message & continue to fold the staged changes into the previous commit with that message (the previous commit's author is preserved) and resume. Lines starting with # are removed. Skip is hidden at fixup -c stops because Git's --skip does not drop this commit."
+                    )
+                }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Break)) => {
                     "Rebase is paused at a break instruction. Inspect the repository, then Continue to resume. Skip is hidden at break stops because Git's --skip acts like Continue here.".to_owned()
+                }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::ExecFailed)) => {
+                    let command = rebase_pause
+                        .and_then(|pause| pause.subject.as_deref())
+                        .map(|command| format!(" (`exec {command}`)"))
+                        .unwrap_or_default();
+                    format!(
+                        "Rebase is paused because an exec command failed{command}. Git has already replayed the commits before this instruction. Inspect or fix the cause, then Continue to resume at the next todo instruction; Git does not rerun the failed exec command on Continue. Skip is hidden at exec failure stops."
+                    )
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::EmptyCommit)) => {
                     let commit = rebase_pause
@@ -6786,7 +7302,9 @@ impl DesktopApp {
             if let Some(kind) = pause_kind.filter(|kind| {
                 matches!(
                     kind,
-                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                    RebasePauseKindView::Reword
+                        | RebasePauseKindView::Squash
+                        | RebasePauseKindView::FixupMessage
                 )
             }) {
                 column = column.child(self.render_pause_message_editor(kind, window, cx));
@@ -6796,7 +7314,9 @@ impl DesktopApp {
             let continue_label = if pause_kind.is_some_and(|kind| {
                 matches!(
                     kind,
-                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                    RebasePauseKindView::Reword
+                        | RebasePauseKindView::Squash
+                        | RebasePauseKindView::FixupMessage
                 )
             }) {
                 "Apply message & continue".to_owned()
@@ -6954,6 +7474,11 @@ impl DesktopApp {
                 "Applying the message folds the staged squash changes into the previous commit and preserves that commit's author. Lines starting with # are removed.",
                 "squash-message-input",
             ),
+            RebasePauseKindView::FixupMessage => (
+                "FIXUP MESSAGE",
+                "Applying the message folds the staged fixup -c changes into the previous commit and preserves that commit's author. Git's prepared message starts from this commit's message; lines starting with # are removed.",
+                "fixup-message-input",
+            ),
             _ => (
                 "REWORD MESSAGE",
                 "Only the commit message is replaced. The commit's tree and author are preserved.",
@@ -6989,6 +7514,8 @@ impl DesktopApp {
                     .debug_selector(move || input_id.into())
                     .key_context("TextInput")
                     .track_focus(&focus_handle)
+                    .role(gpui::Role::MultilineTextInput)
+                    .aria_label(heading)
                     .map(standard_actions(editor.clone()))
                     .on_action({
                         let editor = editor.clone();
@@ -7339,6 +7866,47 @@ impl DesktopApp {
     }
 }
 
+fn selectable_diff_lines_in(diff: &FileDiffView) -> Vec<DiffLineSelection> {
+    diff.hunks
+        .iter()
+        .enumerate()
+        .flat_map(|(hunk_index, hunk)| {
+            hunk.lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| {
+                    matches!(
+                        line.kind,
+                        DiffLineKindView::Addition | DiffLineKindView::Deletion
+                    )
+                })
+                .map(move |(line_index, _)| DiffLineSelection {
+                    hunk_index,
+                    line_index,
+                })
+        })
+        .collect()
+}
+
+/// The diff scroll view renders one child for each hunk header plus one child
+/// for every diff line. Convert a selected diff coordinate to that child index
+/// so keyboard movement can scroll the target row into view.
+fn diff_line_scroll_index(diff: &FileDiffView, target: DiffLineSelection) -> Option<usize> {
+    let hunk = diff.hunks.get(target.hunk_index)?;
+    if target.line_index >= hunk.lines.len() {
+        return None;
+    }
+    let mut index = 0;
+    for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+        index += 1; // hunk header row
+        if hunk_index == target.hunk_index {
+            return Some(index + target.line_index);
+        }
+        index += hunk.lines.len();
+    }
+    None
+}
+
 fn render_error_banner(error: &UiError) -> AnyElement {
     let mut column = div().flex().flex_col().gap_1().child(
         div().flex().items_center().gap_2().child(
@@ -7402,7 +7970,9 @@ impl Render for DesktopApp {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .text_size(px(13.));
+            .text_size(px(13.))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)));
         root = root.child(self.render_top_bar(window, cx));
         if let Some(error) = &self.error {
             root = root.child(render_error_banner(error));
@@ -7416,7 +7986,7 @@ impl Render for DesktopApp {
             root = root.child(self.render_operation_banner(operation, view, window, cx));
         }
         if let Some(editor) = self.rebase_todo_editor.as_ref() {
-            root = root.child(self.render_rebase_todo_editor(editor, cx));
+            root = root.child(self.render_rebase_todo_editor(editor, window, cx));
         } else {
             root = root.child(self.render_body(window, cx));
         }
@@ -7425,7 +7995,7 @@ impl Render for DesktopApp {
     }
 }
 
-fn bind_text_keys(cx: &mut App) {
+fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, None),
         KeyBinding::new("delete", Delete, None),
@@ -7436,6 +8006,18 @@ fn bind_text_keys(cx: &mut App) {
         KeyBinding::new("enter", Enter, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("up", DiffLinePrevious, Some("DiffLineSelection")),
+        KeyBinding::new("down", DiffLineNext, Some("DiffLineSelection")),
+        KeyBinding::new(
+            "shift-up",
+            DiffLineExtendPrevious,
+            Some("DiffLineSelection"),
+        ),
+        KeyBinding::new("shift-down", DiffLineExtendNext, Some("DiffLineSelection")),
+        KeyBinding::new("ctrl-a", DiffLineSelectAll, Some("DiffLineSelection")),
+        KeyBinding::new("cmd-a", DiffLineSelectAll, Some("DiffLineSelection")),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);
 }
 
@@ -7451,7 +8033,7 @@ fn main() {
         .unwrap_or_default();
 
     application().run(move |cx: &mut App| {
-        bind_text_keys(cx);
+        bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1380.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
@@ -7697,6 +8279,28 @@ mod tests {
         repository
     }
 
+    fn keyboard_hunk_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        let lines: Vec<String> = (1..=60).map(|line| format!("line {line}")).collect();
+        repository.write("notes.txt", &format!("{}\n", lines.join("\n")));
+        repository.commit("base");
+        let changed = (1..=60)
+            .map(|line| format!("line {line} changed"))
+            .collect::<Vec<_>>();
+        repository.write("notes.txt", &format!("{}\n", changed.join("\n")));
+        repository
+    }
+
+    fn no_newline_boundary_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        fs::write(repository.path().join("boundary.txt"), b"first\nsecond")
+            .expect("write base without a final newline");
+        repository.commit("base without final newline");
+        fs::write(repository.path().join("boundary.txt"), b"first\nSECOND\n")
+            .expect("replace the no-newline line and add a final newline");
+        repository
+    }
+
     fn cherry_pick_conflict_fixture() -> GitFixture {
         let repository = GitFixture::new();
         repository.write("conflict.txt", "base\n");
@@ -7796,7 +8400,7 @@ mod tests {
         // Git runs through a real Tokio worker and OS processes, outside GPUI's
         // deterministic executor. Parking lets the test wait for those tasks.
         cx.executor().allow_parking();
-        cx.update(bind_text_keys);
+        cx.update(bind_keys);
         cx.add_window_view(|_, cx| DesktopApp::new(cx, String::new()))
     }
 
@@ -7821,6 +8425,32 @@ mod tests {
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("missing debug selector `{selector}`"));
         cx.simulate_click(bounds.center(), modifiers);
+    }
+
+    fn press_keys(cx: &mut VisualTestContext, keys: &str) {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+
+    fn accessibility_tree(cx: &mut VisualTestContext) -> serde_json::Value {
+        // Test windows start without assistive technology attached; this
+        // connects the test accessibility adapter so the tree is captured.
+        cx.simulate_accessibility_activation();
+        let json = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("accessibility tree JSON");
+        serde_json::from_str(&json).expect("valid accessibility tree JSON")
+    }
+
+    fn accessibility_node<'a>(
+        nodes: &'a serde_json::Map<String, serde_json::Value>,
+        label: &str,
+    ) -> &'a serde_json::Value {
+        nodes
+            .iter()
+            .find(|(_, node)| node["aria"]["label"].as_str() == Some(label))
+            .map(|(_, node)| node)
+            .unwrap_or_else(|| panic!("missing accessibility node with label `{label}`"))
     }
 
     fn scroll_into_view(
@@ -12280,6 +12910,738 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn diff_line_shift_click_selects_forward_and_reverse_ranges_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = hunk_batch_ui_fixture();
+        let worktree_before = fs::read_to_string(repository.path().join("notes.txt"))
+            .expect("read worktree before range selection");
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let diff = app_state(&app, cx, |app| app.diff.clone())
+            .expect("unstaged three-hunk diff for range selection");
+        let delete_line2 = diff_line_selection(&diff, DiffLineKindView::Deletion, "line 2");
+        let add_line15 = diff_line_selection(&diff, DiffLineKindView::Addition, "line 15 changed");
+        let add_line28 = diff_line_selection(&diff, DiffLineKindView::Addition, "line 28 changed");
+        let changed = change_line_selections(&diff);
+        assert_eq!(changed.len(), 6);
+        let first = changed
+            .iter()
+            .position(|selection| *selection == delete_line2)
+            .expect("first changed line in diff order");
+        let anchor_at = changed
+            .iter()
+            .position(|selection| *selection == add_line15)
+            .expect("middle anchor in diff order");
+        let last = changed
+            .iter()
+            .position(|selection| *selection == add_line28)
+            .expect("last changed line in diff order");
+        assert!(first < anchor_at && anchor_at < last);
+        let selected = |cx: &VisualTestContext| {
+            app_state(&app, cx, |app| {
+                app.selected_lines.iter().copied().collect::<Vec<_>>()
+            })
+        };
+
+        scroll_into_view(cx, line_selector(add_line15), "diff-scroll");
+        click(cx, line_selector(add_line15));
+        assert_eq!(selected(cx), vec![add_line15]);
+        assert_eq!(
+            app_state(&app, cx, |app| app.line_selection_anchor),
+            Some(add_line15)
+        );
+
+        scroll_into_view(cx, line_selector(add_line28), "diff-scroll");
+        click_with_modifiers(cx, line_selector(add_line28), Modifiers::shift());
+        assert_eq!(selected(cx), changed[anchor_at..=last].to_vec());
+        assert_eq!(
+            app_state(&app, cx, |app| app.line_selection_anchor),
+            Some(add_line15),
+            "Shift-click moves the endpoint but keeps the plain-click anchor"
+        );
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+
+        scroll_into_view(cx, line_selector(delete_line2), "diff-scroll");
+        click_with_modifiers(cx, line_selector(delete_line2), Modifiers::shift());
+        assert_eq!(selected(cx), changed[first..=anchor_at].to_vec());
+        assert!(
+            !selected(cx).contains(&add_line28),
+            "moving the endpoint across the anchor replaces the previous range"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.line_selection_anchor),
+            Some(add_line15)
+        );
+
+        click(cx, "clear-line-selection-button");
+        assert!(selected(cx).is_empty());
+        assert_eq!(app_state(&app, cx, |app| app.line_selection_anchor), None);
+        scroll_into_view(cx, line_selector(delete_line2), "diff-scroll");
+        click_with_modifiers(cx, line_selector(delete_line2), Modifiers::shift());
+        assert_eq!(
+            selected(cx),
+            vec![delete_line2],
+            "Shift-click without an anchor behaves like a plain click"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.line_selection_anchor),
+            Some(delete_line2)
+        );
+
+        scroll_into_view(cx, line_selector(add_line15), "diff-scroll");
+        click(cx, line_selector(add_line15));
+        assert_eq!(selected(cx), vec![delete_line2, add_line15]);
+        assert_eq!(
+            app_state(&app, cx, |app| app.line_selection_anchor),
+            Some(add_line15)
+        );
+        click_with_modifiers(cx, line_selector(add_line15), Modifiers::shift());
+        assert_eq!(
+            selected(cx),
+            vec![add_line15],
+            "a zero-length range replaces non-contiguous selections"
+        );
+
+        click(cx, "clear-line-selection-button");
+        scroll_into_view(cx, line_selector(delete_line2), "diff-scroll");
+        click(cx, line_selector(delete_line2));
+        scroll_into_view(cx, line_selector(add_line15), "diff-scroll");
+        click_with_modifiers(cx, line_selector(add_line15), Modifiers::shift());
+        assert_eq!(selected(cx), changed[first..=anchor_at].to_vec());
+        assert_eq!(selected(cx).len(), 4);
+        assert!(
+            cx.debug_bounds("diff-no-newline-boundary-warning")
+                .is_none()
+        );
+        click(cx, "stage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, diff_staged, lines, anchor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.line_selection_anchor,
+            )
+        });
+        assert!(
+            error.is_none(),
+            "staging a shift-selected range failed: {error:?}"
+        );
+        assert_eq!(diff_staged, Some(false));
+        assert!(lines.is_empty());
+        assert_eq!(
+            anchor, None,
+            "a successful write reloads the diff and clears the range anchor"
+        );
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        let cached_lines = cached.lines().collect::<Vec<_>>();
+        assert!(cached_lines.contains(&"+line 2 changed"));
+        assert!(cached_lines.contains(&"+line 15 changed"));
+        assert!(!cached_lines.contains(&"+line 28 changed"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        let unstaged_lines = unstaged.lines().collect::<Vec<_>>();
+        assert!(unstaged_lines.contains(&"+line 28 changed"));
+        assert!(!unstaged_lines.contains(&"+line 15 changed"));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("notes.txt"))
+                .expect("read worktree after range stage"),
+            worktree_before,
+            "a shift-selected range must not modify the worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn diff_line_keyboard_arrows_and_select_all_via_gpui(cx: &mut TestAppContext) {
+        let repository = keyboard_hunk_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let diff = app_state(&app, cx, |app| app.diff.clone())
+            .expect("unstaged all-changed diff for keyboard selection");
+        let changed = change_line_selections(&diff);
+        assert!(
+            changed.len() > 20,
+            "the keyboard fixture must overflow the viewport"
+        );
+        let last_index = changed.len() - 1;
+        let last = changed[last_index];
+        let selected = |cx: &VisualTestContext| {
+            app_state(&app, cx, |app| {
+                app.selected_lines.iter().copied().collect::<Vec<_>>()
+            })
+        };
+        let anchor = |cx: &VisualTestContext| app_state(&app, cx, |app| app.line_selection_anchor);
+        let focus = |cx: &VisualTestContext| app_state(&app, cx, |app| app.line_selection_focus);
+        let row_is_visible = |cx: &mut VisualTestContext, selection: DiffLineSelection| {
+            let viewport = cx.debug_bounds("diff-scroll").expect("diff viewport");
+            let row = cx
+                .debug_bounds(line_selector(selection))
+                .expect("changed diff row");
+            row.center().y >= viewport.origin.y
+                && row.center().y <= viewport.origin.y + viewport.size.height
+        };
+
+        let viewport_before_wheel = cx.debug_bounds("diff-scroll").expect("diff viewport");
+        cx.simulate_event(gpui::ScrollEvent {
+            position: viewport_before_wheel.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-360.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(
+            app_state(&app, cx, |app| app.diff_scroll_handle.offset().y) < px(0.),
+            "mouse-wheel scrolling should still work with the tracked diff handle"
+        );
+        cx.simulate_event(gpui::ScrollEvent {
+            position: viewport_before_wheel.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(3600.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            app_state(&app, cx, |app| app.diff_scroll_handle.offset().y),
+            px(0.),
+            "scrolling back up should reach the top before keyboard selection starts"
+        );
+
+        click(cx, line_selector(changed[0]));
+        assert_eq!(selected(cx), vec![changed[0]]);
+        assert_eq!(anchor(cx), Some(changed[0]));
+        assert_eq!(focus(cx), Some(changed[0]));
+
+        press_keys(cx, "down");
+        assert_eq!(selected(cx), vec![changed[1]]);
+        assert_eq!(anchor(cx), Some(changed[1]));
+        assert_eq!(focus(cx), Some(changed[1]));
+        press_keys(cx, "up");
+        assert_eq!(selected(cx), vec![changed[0]]);
+        press_keys(cx, "up");
+        assert_eq!(
+            selected(cx),
+            vec![changed[0]],
+            "Up clamps at the first changed line"
+        );
+        assert_eq!(focus(cx), Some(changed[0]));
+
+        press_keys(cx, "shift-down");
+        assert_eq!(selected(cx), changed[..=1].to_vec());
+        assert_eq!(anchor(cx), Some(changed[0]));
+        assert_eq!(focus(cx), Some(changed[1]));
+        press_keys(cx, "shift-down");
+        assert_eq!(selected(cx), changed[..=2].to_vec());
+        assert_eq!(focus(cx), Some(changed[2]));
+        press_keys(cx, "shift-up");
+        assert_eq!(selected(cx), changed[..=1].to_vec());
+        assert_eq!(focus(cx), Some(changed[1]));
+        assert_eq!(
+            anchor(cx),
+            Some(changed[0]),
+            "Shift navigation keeps the anchor"
+        );
+
+        press_keys(cx, "down");
+        assert_eq!(selected(cx), vec![changed[2]]);
+        assert_eq!(anchor(cx), Some(changed[2]));
+        assert_eq!(focus(cx), Some(changed[2]));
+        press_keys(cx, "shift-up");
+        assert_eq!(selected(cx), changed[1..=2].to_vec());
+        assert_eq!(anchor(cx), Some(changed[2]));
+        assert_eq!(focus(cx), Some(changed[1]));
+
+        let viewport_for_scroll_check = cx.debug_bounds("diff-scroll").expect("diff viewport");
+        let first_row_for_scroll_check = cx
+            .debug_bounds(line_selector(changed[0]))
+            .expect("first changed row");
+        let last_row_for_scroll_check = cx
+            .debug_bounds(line_selector(last))
+            .expect("last changed row");
+        assert!(
+            !row_is_visible(cx, last),
+            "the keyboard fixture must put the last changed line below the viewport; viewport={viewport_for_scroll_check:?} first={first_row_for_scroll_check:?} last={last_row_for_scroll_check:?}"
+        );
+        press_keys(cx, "ctrl-a");
+        assert_eq!(selected(cx), changed);
+        assert_eq!(anchor(cx), Some(changed[0]));
+        assert_eq!(focus(cx), Some(last));
+        assert!(app_state(&app, cx, |app| app.selected_hunks.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+        assert!(
+            row_is_visible(cx, last),
+            "Ctrl+A should scroll the last changed line into view"
+        );
+        let offset_after_select_all = app_state(&app, cx, |app| app.diff_scroll_handle.offset().y);
+        assert!(
+            offset_after_select_all < px(0.),
+            "the multi-hunk diff should have scrolled to the last line, offset was {offset_after_select_all:?}"
+        );
+
+        press_keys(cx, "shift-up");
+        assert_eq!(selected(cx), changed[..last_index].to_vec());
+        assert_eq!(focus(cx), Some(changed[last_index - 1]));
+        assert_eq!(anchor(cx), Some(changed[0]));
+        press_keys(cx, "shift-down");
+        assert_eq!(selected(cx), changed);
+        assert_eq!(focus(cx), Some(last));
+
+        click(cx, "clear-line-selection-button");
+        assert!(selected(cx).is_empty());
+        assert_eq!(anchor(cx), None);
+        assert_eq!(focus(cx), None);
+        press_keys(cx, "down");
+        assert_eq!(
+            selected(cx),
+            vec![changed[0]],
+            "Down without an anchor selects the first changed line"
+        );
+        assert_eq!(anchor(cx), Some(changed[0]));
+        assert_eq!(focus(cx), Some(changed[0]));
+        assert!(
+            row_is_visible(cx, changed[0]),
+            "keyboard selection should scroll the first line back into view"
+        );
+
+        click(cx, "clear-line-selection-button");
+        scroll_into_view(cx, line_selector(changed[2]), "diff-scroll");
+        click(cx, line_selector(changed[2]));
+        scroll_into_view(cx, line_selector(changed[4]), "diff-scroll");
+        click_with_modifiers(cx, line_selector(changed[4]), Modifiers::shift());
+        assert_eq!(selected(cx), changed[2..=4].to_vec());
+        assert_eq!(anchor(cx), Some(changed[2]));
+        assert_eq!(focus(cx), Some(changed[4]));
+        press_keys(cx, "shift-up");
+        assert_eq!(selected(cx), changed[2..=3].to_vec());
+        assert_eq!(focus(cx), Some(changed[3]));
+        press_keys(cx, "shift-down");
+        assert_eq!(selected(cx), changed[2..=4].to_vec());
+        assert_eq!(focus(cx), Some(changed[4]));
+        assert!(
+            repository
+                .git(&["diff", "--cached", "--", "notes.txt"])
+                .is_empty(),
+            "keyboard selection alone must not modify the index"
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "M notes.txt",
+            "the file must remain only unstaged after keyboard-only selection"
+        );
+        click(cx, "repository-path-input");
+        press_keys(cx, "down");
+        assert_eq!(
+            selected(cx),
+            changed[2..=4].to_vec(),
+            "diff arrow bindings must not fire while a text input has focus"
+        );
+    }
+
+    #[gpui::test]
+    async fn tab_and_shift_tab_traverse_focusable_controls_via_gpui(cx: &mut TestAppContext) {
+        let repository = hunk_batch_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let path_before = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        let changed = {
+            let diff = app_state(&app, cx, |app| app.diff.clone()).expect("selected file diff");
+            change_line_selections(&diff)
+        };
+        assert_eq!(changed.len(), 6);
+        let diff_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                app.read_with(cx, |app, _| app.diff_keyboard_focus.is_focused(window))
+            })
+        };
+        let focused_label = |cx: &mut VisualTestContext| {
+            let tree = accessibility_tree(cx);
+            let Some(id) = tree["gpui_focus"].as_str() else {
+                return "<none>".to_owned();
+            };
+            tree["nodes"][id]["aria"]["label"]
+                .as_str()
+                .unwrap_or("<unlabeled>")
+                .to_owned()
+        };
+
+        // Typing the repository path left that input focused; make it explicit
+        // after clicking the non-focusable file row.
+        click(cx, "repository-path-input");
+        cx.run_until_parked();
+
+        press_keys(cx, "tab");
+        assert_eq!(
+            focused_label(cx),
+            "New branch name",
+            "Tab from the path input should focus the branch-name input"
+        );
+        cx.simulate_input("b");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
+            "b",
+            "Tab from the path input should focus the branch-name input"
+        );
+
+        press_keys(cx, "tab");
+        assert_eq!(focused_label(cx), "Diff for notes.txt");
+        assert!(diff_focused(cx), "Tab should focus the diff scroll area");
+        press_keys(cx, "down");
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![changed[0]],
+            "the diff keyboard bindings should work immediately after tabbing into the diff"
+        );
+
+        press_keys(cx, "tab");
+        assert_eq!(focused_label(cx), "Commit message");
+        cx.simulate_input("m");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            "m",
+            "Tab from the diff should focus the commit-message input"
+        );
+
+        press_keys(cx, "tab");
+        assert_eq!(focused_label(cx), "Repository path");
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
+            format!("{path_before}x"),
+            "Tab from the commit-message input should wrap to the path input"
+        );
+
+        press_keys(cx, "shift-tab");
+        assert_eq!(focused_label(cx), "Commit message");
+        cx.simulate_input("n");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            "mn",
+            "Shift+Tab should wrap from the path input to the commit-message input"
+        );
+
+        press_keys(cx, "shift-tab");
+        assert_eq!(focused_label(cx), "Diff for notes.txt");
+        assert!(
+            diff_focused(cx),
+            "Shift+Tab should return to the diff scroll area"
+        );
+        press_keys(cx, "shift-tab");
+        assert_eq!(focused_label(cx), "New branch name");
+        cx.simulate_input("c");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
+            "bc",
+            "Shift+Tab from the diff should focus the branch-name input"
+        );
+        press_keys(cx, "shift-tab");
+        assert_eq!(focused_label(cx), "Repository path");
+        cx.simulate_input("y");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
+            format!("{path_before}xy"),
+            "Shift+Tab from the branch-name input should focus the path input"
+        );
+    }
+
+    #[gpui::test]
+    async fn diff_accessibility_tree_exposes_focus_metadata_and_active_line_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = hunk_batch_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let addition = {
+            let diff = app_state(&app, cx, |app| app.diff.clone()).expect("selected file diff");
+            diff_line_selection(&diff, DiffLineKindView::Addition, "line 2 changed")
+        };
+        let addition_label = "Added line: line 2 changed";
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, "Repository path")["aria"]["role"],
+            "TextInput"
+        );
+        assert_eq!(
+            accessibility_node(nodes, "New branch name")["aria"]["role"],
+            "TextInput"
+        );
+        assert_eq!(
+            accessibility_node(nodes, "Commit message")["aria"]["role"],
+            "MultilineTextInput"
+        );
+        let diff_node = accessibility_node(nodes, "Diff for notes.txt");
+        assert_eq!(diff_node["aria"]["role"], "Group");
+        let description = diff_node["aria"]["description"]
+            .as_str()
+            .expect("diff accessibility description");
+        assert!(description.contains("Tab or Shift plus Tab"));
+        assert!(description.contains("Use Up and Down"));
+        assert_eq!(
+            nodes
+                .values()
+                .filter(|node| node["aria"]["role"] == "CheckBox")
+                .count(),
+            6,
+            "every changed line should expose a CheckBox accessibility node"
+        );
+        let addition_node = accessibility_node(nodes, addition_label);
+        assert_eq!(addition_node["aria"]["role"], "CheckBox");
+        assert_eq!(addition_node["aria"]["toggled"], "False");
+        assert!(
+            tree["active_descendant_focus"].is_null(),
+            "no changed line should be the active descendant before selection"
+        );
+
+        click(cx, line_selector(addition));
+        cx.run_until_parked();
+        let tree_after = accessibility_tree(cx);
+        let nodes_after = tree_after["nodes"]
+            .as_object()
+            .expect("accessibility nodes");
+        let (addition_id, addition_node) = nodes_after
+            .iter()
+            .find(|(_, node)| node["aria"]["label"].as_str() == Some(addition_label))
+            .expect("selected addition accessibility node");
+        assert_eq!(addition_node["aria"]["toggled"], "True");
+        assert_eq!(
+            tree_after["active_descendant_focus"].as_str(),
+            Some(addition_id.as_str()),
+            "the selected diff line should be reported as the active descendant"
+        );
+        let diff_after = nodes_after
+            .iter()
+            .find(|(_, node)| node["aria"]["label"].as_str() == Some("Diff for notes.txt"))
+            .expect("diff accessibility node after selection");
+        assert_eq!(
+            tree_after["gpui_focus"].as_str(),
+            Some(diff_after.0.as_str()),
+            "the diff group should hold the real keyboard focus"
+        );
+        let description_after = diff_after.1["aria"]["description"]
+            .as_str()
+            .expect("diff accessibility description after selection");
+        assert!(description_after.contains("Selected changed lines: 1."));
+    }
+
+    #[gpui::test]
+    async fn diff_line_no_newline_boundary_warns_and_blocks_batch_until_paired_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = no_newline_boundary_ui_fixture();
+        let original_worktree = fs::read(repository.path().join("boundary.txt"))
+            .expect("read original boundary worktree");
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let diff =
+            app_state(&app, cx, |app| app.diff.clone()).expect("unstaged no-newline boundary diff");
+        assert!(!diff.staged);
+        assert!(
+            diff.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.kind == DiffLineKindView::Note),
+            "the fixture must expose Git's no-newline note"
+        );
+        let addition = diff_line_selection(&diff, DiffLineKindView::Addition, "SECOND");
+        let deletion = diff_line_selection(&diff, DiffLineKindView::Deletion, "second");
+
+        scroll_into_view(cx, line_selector(addition), "diff-scroll");
+        click(cx, line_selector(addition));
+        assert_eq!(
+            app_state(&app, cx, |app| {
+                app.selected_lines.iter().copied().collect::<Vec<_>>()
+            }),
+            vec![addition]
+        );
+        assert!(
+            cx.debug_bounds("diff-no-newline-boundary-warning")
+                .is_some(),
+            "selecting only the addition must warn before requesting the write"
+        );
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+        click(cx, "stage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, lines, anchor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.selected_lines.clone(),
+                app.line_selection_anchor,
+            )
+        });
+        assert_eq!(
+            error.as_ref().map(|error| error.code.as_str()),
+            Some("invalid_input"),
+            "the unpaired boundary range must be rejected locally"
+        );
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), vec![addition]);
+        assert_eq!(anchor, Some(addition));
+        assert!(
+            repository
+                .git(&["diff", "--cached", "--", "boundary.txt"])
+                .is_empty()
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "boundary.txt"]),
+            "M boundary.txt",
+            "GitFixture::git trims porcelain's leading status column space"
+        );
+        assert_eq!(
+            fs::read(repository.path().join("boundary.txt"))
+                .expect("read worktree after blocked stage"),
+            original_worktree
+        );
+
+        scroll_into_view(cx, line_selector(deletion), "diff-scroll");
+        click(cx, line_selector(deletion));
+        assert!(
+            cx.debug_bounds("diff-no-newline-boundary-warning")
+                .is_none(),
+            "including the paired deletion clears the boundary warning"
+        );
+        click(cx, "stage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, diff, diff_staged, lines, anchor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.line_selection_anchor,
+            )
+        });
+        assert!(
+            error.is_none(),
+            "staging the paired no-newline changes failed: {error:?}"
+        );
+        assert_eq!(diff_staged, Some(true));
+        assert!(lines.is_empty());
+        assert_eq!(anchor, None);
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "boundary.txt"]);
+        let cached_lines = cached.lines().collect::<Vec<_>>();
+        assert!(cached_lines.contains(&"-second"));
+        assert!(cached_lines.contains(&"+SECOND"));
+        assert_eq!(
+            fs::read(repository.path().join("boundary.txt"))
+                .expect("read worktree after paired stage"),
+            original_worktree
+        );
+
+        let diff = diff.expect("staged no-newline boundary diff");
+        assert!(diff.staged);
+        assert!(
+            diff.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.kind == DiffLineKindView::Note)
+        );
+        let staged_deletion = diff_line_selection(&diff, DiffLineKindView::Deletion, "second");
+        let staged_addition = diff_line_selection(&diff, DiffLineKindView::Addition, "SECOND");
+        scroll_into_view(cx, line_selector(staged_deletion), "diff-scroll");
+        click(cx, line_selector(staged_deletion));
+        assert!(
+            cx.debug_bounds("diff-no-newline-boundary-warning")
+                .is_some(),
+            "the staged-side selection must warn for the mirrored boundary"
+        );
+        assert!(cx.debug_bounds("unstage-selected-lines-button").is_some());
+        click(cx, "unstage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, lines, anchor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.selected_lines.clone(),
+                app.line_selection_anchor,
+            )
+        });
+        assert_eq!(
+            error.as_ref().map(|error| error.code.as_str()),
+            Some("invalid_input"),
+            "the staged deletion range must be rejected locally until paired"
+        );
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), vec![staged_deletion]);
+        assert_eq!(anchor, Some(staged_deletion));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "boundary.txt"]),
+            "M  boundary.txt"
+        );
+        assert_eq!(
+            repository.git(&["diff", "--cached", "--unified=0", "--", "boundary.txt"]),
+            cached
+        );
+
+        scroll_into_view(cx, line_selector(staged_addition), "diff-scroll");
+        click(cx, line_selector(staged_addition));
+        assert!(
+            cx.debug_bounds("diff-no-newline-boundary-warning")
+                .is_none(),
+            "including the paired staged addition clears the boundary warning"
+        );
+        click(cx, "unstage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, diff_staged, lines, anchor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.line_selection_anchor,
+            )
+        });
+        assert!(
+            error.is_none(),
+            "unstaging the paired no-newline changes failed: {error:?}"
+        );
+        assert_eq!(diff_staged, Some(false));
+        assert!(lines.is_empty());
+        assert_eq!(anchor, None);
+        assert!(
+            repository
+                .git(&["diff", "--cached", "--", "boundary.txt"])
+                .is_empty()
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "boundary.txt"]),
+            "M boundary.txt"
+        );
+        assert_eq!(
+            fs::read(repository.path().join("boundary.txt"))
+                .expect("read worktree after paired unstage"),
+            original_worktree
+        );
+    }
+
+    #[gpui::test]
     async fn rebase_todo_editor_reorders_cycles_and_starts_via_gpui(cx: &mut TestAppContext) {
         let repository = rebase_stack_ui_fixture();
         let initial_head = repository.head_oid();
@@ -12360,7 +13722,10 @@ mod tests {
             RebaseTodoAction::Edit,
             RebaseTodoAction::Squash,
             RebaseTodoAction::Fixup,
+            RebaseTodoAction::FixupWithMessage,
             RebaseTodoAction::Drop,
+            RebaseTodoAction::PickAndBreak,
+            RebaseTodoAction::PickAndExec,
             RebaseTodoAction::Pick,
         ] {
             click(cx, "rebase-todo-action-0");
@@ -12385,6 +13750,9 @@ mod tests {
         assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
         assert!(cx.debug_bounds("rebase-todo-editor").is_some());
 
+        click(cx, "rebase-todo-action-0");
+        click(cx, "rebase-todo-action-0");
+        click(cx, "rebase-todo-action-0");
         click(cx, "rebase-todo-action-0");
         click(cx, "rebase-todo-action-0");
         click(cx, "rebase-todo-up-1");
@@ -12646,7 +14014,7 @@ mod tests {
         assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
         assert!(cx.debug_bounds("rebase-todo-editor").is_some());
 
-        for _ in 0..3 {
+        for _ in 0..6 {
             click(cx, "rebase-todo-action-0");
         }
         for _ in 0..3 {
@@ -12795,5 +14163,546 @@ mod tests {
             app_state(&app, cx, |app| app.reword_message_target.clone()),
             None
         );
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_break_pauses_after_selected_commit_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = rebase_stack_ui_fixture();
+        let initial_head = repository.head_oid();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        for _ in 0..7 {
+            click(cx, "rebase-todo-action-1");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::PickAndBreak,
+                RebaseTodoAction::Pick
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "starting a todo plan with Break should pause without a Git error: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository paused after the todo Break");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert!(view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(
+            view.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Break)
+        );
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("rebase-pause-break").is_some());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("reword-message-input").is_none());
+        assert!(cx.debug_bounds("squash-message-input").is_none());
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 2\nfeature 1\nmain change\nbase",
+            "the selected commit is replayed before the break stops"
+        );
+        assert_eq!(
+            repository.git(&["rev-list", "--count", "HEAD"]),
+            "4",
+            "the instruction after Break must not run before Continue"
+        );
+        assert_eq!(repository.git(&["branch", "--show-current"]), "");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_ne!(repository.head_oid(), initial_head);
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "continuing the Break failed: {error:?}");
+        let view = view.expect("repository after continuing the todo Break");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(!view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            repository.git(&["log", "-5", "--format=%s"]),
+            "feature 3\nfeature 2\nfeature 1\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "5");
+        for index in 1..=3 {
+            assert_eq!(
+                repository.git(&["show", &format!("HEAD:feature-{index}.txt")]),
+                format!("feature {index}")
+            );
+        }
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_fixup_with_message_edits_its_message_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = rebase_stack_ui_fixture();
+        let initial_head = repository.head_oid();
+        let original_second_oid = repository.git(&["rev-parse", "HEAD~1"]);
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        for _ in 0..5 {
+            click(cx, "rebase-todo-action-1");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::FixupWithMessage,
+                RebaseTodoAction::Pick
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "starting a Fixup -c plan should pause without a Git error: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository paused at Fixup -c");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert!(view.branch.detached);
+        assert_eq!(
+            view.files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path.as_str(),
+                        file.staged,
+                        file.unstaged,
+                        file.conflicted,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![("feature-2.txt", true, false, false)]
+        );
+        let pause = view.rebase_pause.as_ref().expect("Fixup -c pause detail");
+        assert_eq!(pause.kind, RebasePauseKindView::FixupMessage);
+        assert_eq!(pause.subject.as_deref(), Some("feature 2"));
+        assert_eq!(
+            pause.commit_oid.as_deref(),
+            Some(original_second_oid.as_str())
+        );
+        let prepared = pause
+            .message
+            .as_deref()
+            .expect("Fixup -c carries Git's prepared message");
+        assert!(prepared.starts_with("# This is a combination of 2 commits."));
+        assert!(prepared.contains("# The 1st commit message will be skipped:"));
+        assert!(prepared.contains("# feature 1"));
+        assert!(prepared.contains("feature 2"));
+        let seeded = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(seeded, prepared);
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            pause.commit_oid
+        );
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("rebase-pause-fixup-message").is_some());
+        assert!(cx.debug_bounds("fixup-message-input").is_some());
+        assert!(cx.debug_bounds("rebase-pause-squash").is_none());
+        assert!(cx.debug_bounds("squash-message-input").is_none());
+        assert!(cx.debug_bounds("reword-message-input").is_none());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        let paused_head = repository.head_oid();
+        assert_eq!(
+            repository.git(&["log", "-3", "--format=%s"]),
+            "feature 1\nmain change\nbase"
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1"]),
+            "A  feature-2.txt"
+        );
+
+        app.update(cx, |app, cx| {
+            app.reword_message_value.update(cx, |value, cx| {
+                value.clear();
+                cx.notify();
+            });
+            cx.notify();
+        });
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        let error = error.expect("an empty Fixup -c message must be rejected locally");
+        assert_eq!(error.code, "invalid_input");
+        assert_eq!(error.message, "Fixup -c message must not be empty");
+        let view = view.expect("repository remains at the Fixup -c pause");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            view.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::FixupMessage)
+        );
+        assert_eq!(
+            repository.head_oid(),
+            paused_head,
+            "empty-message validation must not touch Git"
+        );
+        assert!(cx.debug_bounds("fixup-message-input").is_some());
+
+        click(cx, "fixup-message-input");
+        cx.simulate_input("Rewritten fixup message");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            "Rewritten fixup message"
+        );
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            error.is_none(),
+            "applying the Fixup -c message failed: {error:?}"
+        );
+        let view = view.expect("repository after completing the Fixup -c rebase");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(!view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(cx.debug_bounds("fixup-message-input"), None);
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 3\nRewritten fixup message\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        for index in 1..=3 {
+            assert_eq!(
+                repository.git(&["show", &format!("HEAD:feature-{index}.txt")]),
+                format!("feature {index}")
+            );
+        }
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            ""
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            None
+        );
+        assert_ne!(repository.head_oid(), initial_head);
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_exec_runs_command_from_keyed_row_input_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = rebase_stack_ui_fixture();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        for _ in 0..8 {
+            click(cx, "rebase-todo-action-1");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::PickAndExec,
+                RebaseTodoAction::Pick
+            ]
+        );
+        assert!(cx.debug_bounds("rebase-todo-exec-input-0").is_none());
+        assert!(cx.debug_bounds("rebase-todo-exec-input-1").is_some());
+        let editor_head = repository.head_oid();
+        click(cx, "rebase-todo-start-button");
+        let (error, editor) = app_state(&app, cx, |app| {
+            (app.error.clone(), app.rebase_todo_editor.clone())
+        });
+        let error = error.expect("an empty exec command must be rejected locally");
+        assert_eq!(error.code, "invalid_input");
+        assert_eq!(error.message, "Exec at position 2 needs a shell command.");
+        assert!(editor.is_some());
+        assert_eq!(repository.head_oid(), editor_head);
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert!(
+            repository
+                .git(&["branch", "--list", "ghd-exec-marker"])
+                .is_empty()
+        );
+
+        click(cx, "rebase-todo-exec-input-1");
+        cx.simulate_input("git branch ghd-exec-marker");
+        let command = app.read_with(cx, |app, cx| {
+            app.rebase_todo_editor
+                .as_ref()
+                .expect("todo editor remains open")
+                .rows[1]
+                .exec_command
+                .read(cx)
+                .clone()
+        });
+        assert_eq!(command, "git branch ghd-exec-marker");
+
+        // Move the Exec row above the first commit, edit it through the input
+        // now at index 0, then move it back. The keyed editor state must keep
+        // editing the same row's command entity across reorder operations.
+        click(cx, "rebase-todo-up-1");
+        assert_eq!(
+            rebase_todo_subjects(&app, cx),
+            vec!["feature 2", "feature 1", "feature 3"]
+        );
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::PickAndExec,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        assert!(cx.debug_bounds("rebase-todo-exec-input-0").is_some());
+        assert!(cx.debug_bounds("rebase-todo-exec-input-1").is_none());
+        click(cx, "rebase-todo-exec-input-0");
+        cx.simulate_keystrokes("end");
+        cx.simulate_input(" && git branch ghd-exec-marker-2");
+        let command_after_move = app.read_with(cx, |app, cx| {
+            app.rebase_todo_editor
+                .as_ref()
+                .expect("todo editor remains open")
+                .rows[0]
+                .exec_command
+                .read(cx)
+                .clone()
+        });
+        assert_eq!(
+            command_after_move,
+            "git branch ghd-exec-marker && git branch ghd-exec-marker-2"
+        );
+        click(cx, "rebase-todo-down-0");
+        assert_eq!(
+            rebase_todo_subjects(&app, cx),
+            vec!["feature 1", "feature 2", "feature 3"]
+        );
+        let command_moved_back = app.read_with(cx, |app, cx| {
+            app.rebase_todo_editor
+                .as_ref()
+                .expect("todo editor remains open")
+                .rows[1]
+                .exec_command
+                .read(cx)
+                .clone()
+        });
+        assert_eq!(command_moved_back, command_after_move);
+
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "using an Exec todo plan should complete: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository after Exec todo");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(view.files.is_empty());
+        assert_eq!(
+            repository.git(&["log", "-5", "--format=%s"]),
+            "feature 3\nfeature 2\nfeature 1\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "5");
+        let feature_two_oid = repository.git(&["rev-parse", "HEAD~1"]);
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/ghd-exec-marker"]),
+            feature_two_oid
+        );
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/ghd-exec-marker-2"]),
+            feature_two_oid
+        );
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("rebase-todo-exec-input-1"), None);
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_exec_failure_pauses_and_continue_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        for _ in 0..8 {
+            click(cx, "rebase-todo-action-1");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::PickAndExec,
+                RebaseTodoAction::Pick
+            ]
+        );
+        click(cx, "rebase-todo-exec-input-1");
+        cx.simulate_input("false");
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "an exec failure should be shown as a paused rebase: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository paused at a failed exec");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert!(view.branch.detached);
+        assert!(view.files.is_empty());
+        let pause = view
+            .rebase_pause
+            .as_ref()
+            .expect("exec failure pause detail");
+        assert_eq!(pause.kind, RebasePauseKindView::ExecFailed);
+        assert_eq!(pause.subject.as_deref(), Some("false"));
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("rebase-pause-exec-failed").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 2\nfeature 1\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(repository.git(&["branch", "--show-current"]), "");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            error.is_none(),
+            "Continue should resume at the next todo after an exec failure: {error:?}"
+        );
+        let view = view.expect("repository after continuing past the exec failure");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(view.files.is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            repository.git(&["log", "-5", "--format=%s"]),
+            "feature 3\nfeature 2\nfeature 1\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "5");
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
     }
 }

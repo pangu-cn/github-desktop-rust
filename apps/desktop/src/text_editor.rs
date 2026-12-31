@@ -38,7 +38,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
+        let focus_handle = cx.focus_handle().tab_stop(true);
 
         let focus_sub = cx.on_focus(&focus_handle, window, |this, _window, cx| {
             this.start_blink(cx);

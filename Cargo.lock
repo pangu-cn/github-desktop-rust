@@ -1647,6 +1647,7 @@ dependencies = [
  "ghd-infra",
  "gpui",
  "gpui_platform",
+ "serde_json",
  "tempfile",
  "tokio",
  "unicode-segmentation",

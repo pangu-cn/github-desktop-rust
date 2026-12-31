@@ -7,7 +7,7 @@ use ghd_application::{GitEngine, GitError};
 use ghd_domain::{
     BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent,
     DiffLineSelection, FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind,
-    RebaseTodoAction, RebaseTodoInstruction, RepositoryKey, RepositoryOperation, RepositoryRoot,
+    RebaseTodoInstruction, RepositoryKey, RepositoryOperation, RepositoryRoot,
     WorkingDirectoryStatus, contains_conflict_markers,
 };
 use tokio::io::AsyncWriteExt;
@@ -175,9 +175,7 @@ impl GitCliEngine {
         let git_dir = self.absolute_git_dir(root).await?;
         let todo = read_rebase_metadata(&git_dir.join("rebase-merge"), "git-rebase-todo")
             .unwrap_or_default();
-        Ok(todo
-            .lines()
-            .any(|line| matches!(line.split_whitespace().next(), Some("reword" | "squash"))))
+        Ok(todo.lines().any(rebase_todo_line_needs_message_editor))
     }
 }
 
@@ -572,17 +570,30 @@ impl GitEngine for GitCliEngine {
         let message = read_rebase_metadata(&merge_dir, "message");
         let commit_oid = read_rebase_metadata(&merge_dir, "stopped-sha");
         let done = read_rebase_metadata(&merge_dir, "done").unwrap_or_default();
-        let last_command = done
+        let last_line = done
             .lines()
             .rev()
             .find(|line| !line.trim().is_empty())
-            .and_then(|line| line.split_whitespace().next())
             .unwrap_or("");
+        let mut last_tokens = last_line.split_whitespace();
+        let last_command = last_tokens.next().unwrap_or("");
+        let last_flag = last_tokens.next();
 
         let kind = if last_command == "squash" {
             // A squash stop also has `rebase-merge/amend` (the first commit of
             // the combination at HEAD), so it must be classified before Edit.
             RebasePauseKind::Squash
+        } else if last_command == "fixup" && last_flag == Some("-c") {
+            // `fixup -c` stages the current commit and prepares a combined
+            // message, just like Squash, but starts from the fixup commit's
+            // message. It also has an `amend` file, so classify it before Edit.
+            RebasePauseKind::FixupMessage
+        } else if last_command == "exec" {
+            // A successful exec instruction does not pause. If Git leaves the
+            // rebase stopped with `exec` as the last done command, that command
+            // failed; Continue resumes at the next instruction without rerunning
+            // it.
+            RebasePauseKind::ExecFailed
         } else if merge_dir.join("amend").is_file() {
             RebasePauseKind::Edit
         } else if last_command == "break" {
@@ -607,15 +618,26 @@ impl GitEngine for GitCliEngine {
         } else {
             RebasePauseKind::Other
         };
-        let subject = message.as_deref().and_then(|message| {
-            message
-                .lines()
+        let subject = if kind == RebasePauseKind::ExecFailed {
+            last_line
+                .trim()
+                .strip_prefix("exec")
                 .map(str::trim)
-                .find(|line| {
-                    !line.is_empty() && (kind != RebasePauseKind::Squash || !line.starts_with('#'))
-                })
+                .filter(|command| !command.is_empty())
                 .map(str::to_owned)
-        });
+        } else {
+            let skip_comments = matches!(
+                kind,
+                RebasePauseKind::Squash | RebasePauseKind::FixupMessage
+            );
+            message.as_deref().and_then(|message| {
+                message
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && (!skip_comments || !line.starts_with('#')))
+                    .map(str::to_owned)
+            })
+        };
 
         Ok(Some(RebasePause {
             kind,
@@ -684,13 +706,13 @@ impl GitEngine for GitCliEngine {
         .await
     }
 
-    async fn complete_squash_commit(
+    async fn complete_combined_commit(
         &self,
         root: &RepositoryRoot,
         message: &str,
     ) -> Result<(), GitError> {
-        // Unlike reword's `--only`, this amend intentionally commits the
-        // staged squash result into HEAD while preserving HEAD's author.
+        // Unlike reword's `--only`, this amend intentionally commits a staged
+        // squash or `fixup -c` result into HEAD while preserving HEAD's author.
         // `--cleanup=strip` matches Git's editor cleanup for the prepared
         // combined message, whose header and section labels start with `#`.
         self.commit_with_message(
@@ -867,16 +889,49 @@ impl GitEngine for GitCliEngine {
                 message: "an interactive rebase needs at least one todo instruction".into(),
             });
         }
-        let todo_text = todo
-            .iter()
-            .map(|instruction| {
-                format!(
-                    "{} {}\n",
-                    instruction.action.git_command(),
-                    instruction.commit_oid
-                )
-            })
-            .collect::<String>();
+        let mut todo_text = String::new();
+        for instruction in todo {
+            let mut line = format!(
+                "{} {}\n",
+                instruction.action.git_command(),
+                instruction.commit_oid
+            );
+            if instruction.action.needs_exec_command() {
+                let Some(command) = instruction
+                    .exec_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                else {
+                    return Err(GitError::Parse {
+                        operation,
+                        message: "an exec instruction needs a non-empty shell command".into(),
+                    });
+                };
+                if command.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
+                    return Err(GitError::Parse {
+                        operation,
+                        message: "an exec command must be a single line".into(),
+                    });
+                }
+                line.push_str("exec ");
+                line.push_str(command);
+                line.push('\n');
+            } else if instruction.exec_command.is_some() {
+                return Err(GitError::Parse {
+                    operation,
+                    message: "only an exec instruction can carry a shell command".into(),
+                });
+            }
+            if instruction.action.inserts_break_after() {
+                // `break` is a standalone Git todo command with no commit
+                // id. Placing it after this pick pauses before the next
+                // instruction, or before Git finalizes the branch when this
+                // is the last instruction.
+                line.push_str("break\n");
+            }
+            todo_text.push_str(&line);
+        }
         let plan = tempfile::Builder::new()
             .prefix("ghd-rebase-todo-")
             .suffix(".txt")
@@ -889,12 +944,10 @@ impl GitEngine for GitCliEngine {
             operation: "write interactive rebase plan",
             source,
         })?;
-        let editor = if todo.iter().any(|instruction| {
-            matches!(
-                instruction.action,
-                RebaseTodoAction::Reword | RebaseTodoAction::Squash
-            )
-        }) {
+        let editor = if todo
+            .iter()
+            .any(|instruction| instruction.action.needs_message_editor())
+        {
             "false"
         } else {
             "true"
@@ -1171,6 +1224,15 @@ fn rebase_empty_mode_arg(mode: RebaseEmptyMode) -> &'static str {
         RebaseEmptyMode::Drop => "--empty=drop",
         RebaseEmptyMode::Keep => "--empty=keep",
         RebaseEmptyMode::Stop => "--empty=stop",
+    }
+}
+
+fn rebase_todo_line_needs_message_editor(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    match tokens.next() {
+        Some("reword" | "squash") => true,
+        Some("fixup") => tokens.next() == Some("-c"),
+        _ => false,
     }
 }
 

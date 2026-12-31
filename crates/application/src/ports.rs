@@ -217,13 +217,13 @@ pub trait GitEngine: Send + Sync {
         message: &str,
     ) -> Result<(), GitError>;
 
-    /// Complete a paused squash combination: replace HEAD (the first commit
-    /// of the combination) with a commit containing the staged squash result
-    /// and the edited combined message, preserving HEAD's author, then leave
-    /// the rebase paused for the subsequent Continue. The application
-    /// validates that Git is stopped at a squash pause and that the message is
+    /// Complete a paused combined-message stop (`squash` or `fixup -c`):
+    /// replace HEAD (the first commit of the combination) with a commit
+    /// containing the staged result and the edited combined message, preserving
+    /// HEAD's author, then leave the rebase paused for the subsequent Continue.
+    /// The application validates the pause kind and that the message is
     /// non-empty before calling this method.
-    async fn complete_squash_commit(
+    async fn complete_combined_commit(
         &self,
         root: &RepositoryRoot,
         message: &str,

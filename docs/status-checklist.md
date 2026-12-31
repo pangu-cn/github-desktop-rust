@@ -1,0 +1,24 @@
+# Current status checklist
+
+This checklist tracks the current Desktop Rust implementation slice. See the
+[user guide](user-guide.md) for product usage, the
+[README](../README.md) for quick start, and
+[implementation progress](implementation-progress.md) for completed items and
+known gaps.
+
+- [x] Native GPUI ADR and superseded Tauri ADR
+- [x] Cargo workspace: `domain`, `application`, `contracts`, `infra`, `desktop`
+- [x] Read-only repository open + status slice
+- [x] Git `--porcelain=2 -z --branch` parser with unit and real-repository tests
+- [x] Read-only branches, history, and staged/unstaged file diff queries
+- [x] File-level, hunk-level, and changed-line stage/unstage, including multi-hunk and multi-line selection, Shift-click ranges across hunks, and focused-diff keyboard range selection (Up/Down, Shift+Up/Down, Ctrl/Cmd+A) applied as one patch, with Tab/Shift-Tab focus traversal, a visible diff focus outline, basic accessibility roles/labels, a stale-diff fingerprint guard, a pre-write no-final-newline boundary warning, safe discard of unstaged changes, commit, amend, optimistic revision checks, and write serialisation
+- [x] Local branch create-and-switch, switch, safe delete with confirmation, and branch-name validation
+- [x] Merge local branch; detect paused merge/rebase/cherry-pick/revert state; mark conflicts resolved and use confirmed Continue, Skip (not merge), Quit, and Abort controls; cherry-pick `--allow-empty` for initially empty commits; classify rebase conflict/edit/reword/break/empty pauses with tailored banner guidance, edit a paused reword message in-app, and explicitly keep an empty commit
+- [x] Start Rebase onto a local branch with `--empty=drop|keep|stop` handling (clean cherry-picks are reapplied), an in-app interactive todo editor with Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec actions and reordering, Cherry-pick a selected non-merge commit or contiguous non-merge first-parent range, or Revert a selected commit, with inline confirmation
+- [x] Conflict view with base/ours/theirs index stages, read-only `git diff --cc` combined diff, binary and missing-stage notes, and an advisory leftover-conflict-marker warning
+- [x] Take ours / Take theirs conflict actions with confirmation; they only replace the worktree and leave the index unmerged until Mark resolved
+- [x] In-app text editing of conflicted worktree files with confirmed Save changes, draft discard, stale-content protection, and unsaved-draft guards
+- [x] Native GPUI desktop view with status, branches, history, diff, conflict details, commit, discard, branch, and operation controls
+- [x] GPUI text editor with cursor movement, deletion, Unicode grapheme handling, clipboard paste, and the platform input/IME bridge
+- [x] GPUI interaction tests driven by `VisualTestContext` and real temporary Git repositories
+- [ ] SQLite-backed repository registry, sync, and account services
