@@ -1,0 +1,2276 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use ghd_contracts::{
+    BranchRefView, CommitResultView, CommitSummaryView, ConflictDetailsView, ConflictStageViewKind,
+    DiffLineKindView, FileDiffView, RebasePauseView, RepositoryOperationView, RepositoryView,
+};
+use ghd_domain::{
+    BranchKind, ConflictStage, DiffLineSelection, FileChange, FileChangeKind, GitPath,
+    RebaseEmptyMode, RebasePause, RebasePauseKind, RepositoryId, RepositoryOperation,
+    RepositoryRoot, WorkingDirectoryStatus,
+};
+use uuid::Uuid;
+
+use crate::{AppError, GitEngine, RepositoryCoordinator, RepositoryWriteGuard};
+
+const DEFAULT_HISTORY_LIMIT: u32 = 50;
+const MAX_HISTORY_LIMIT: u32 = 200;
+const MAX_CHERRY_PICK_RANGE: usize = 50;
+
+#[derive(Clone)]
+struct RepositoryRecord {
+    root: RepositoryRoot,
+    revision: u32,
+    status: WorkingDirectoryStatus,
+}
+
+struct WriteContext {
+    id: RepositoryId,
+    root: RepositoryRoot,
+    status: WorkingDirectoryStatus,
+    _guard: RepositoryWriteGuard,
+}
+
+/// Use cases for the repository workspace.
+///
+/// The registry is intentionally in-memory for the first walking skeleton.
+/// SQLite-backed persistence replaces it in the M2 slice without changing the
+/// command/contract shape.
+#[derive(Clone)]
+pub struct RepositoryService {
+    engine: Arc<dyn GitEngine>,
+    coordinator: RepositoryCoordinator,
+    repositories: Arc<RwLock<HashMap<RepositoryId, RepositoryRecord>>>,
+}
+
+impl RepositoryService {
+    pub fn new(engine: Arc<dyn GitEngine>) -> Self {
+        Self {
+            engine,
+            coordinator: RepositoryCoordinator::default(),
+            repositories: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Open a repository by path and return a fresh read model.
+    ///
+    /// Opening the same canonical root again reuses the repository id.
+    pub async fn open_repository(&self, path: &Path) -> Result<RepositoryView, AppError> {
+        let canonical_path =
+            std::fs::canonicalize(path).map_err(|source| AppError::InvalidPath {
+                path: path.to_path_buf(),
+                source,
+            })?;
+
+        let root = self.engine.discover(&canonical_path).await?;
+        let status = self.engine.status(&root).await?;
+        let (repository_id, revision) = self.register_snapshot(root.clone(), status.clone())?;
+
+        self.build_view(&repository_id, revision, &root, &status)
+            .await
+    }
+
+    /// Refresh and return the view model for an already opened repository.
+    pub async fn get_repository_view(
+        &self,
+        repository_id: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let id = RepositoryId::new(repository_id);
+        let root = self.repository_root(&id)?;
+        let status = self.engine.status(&root).await?;
+        let revision = self.update_snapshot(&id, &status)?;
+        self.build_view(&id, revision, &root, &status).await
+    }
+
+    /// List local and remote branches for a registered repository.
+    pub async fn list_branches(&self, repository_id: &str) -> Result<Vec<BranchRefView>, AppError> {
+        let root = self.repository_root(&RepositoryId::new(repository_id))?;
+        let branches = self.engine.branches(&root).await?;
+        Ok(branches.iter().map(BranchRefView::from_ref).collect())
+    }
+
+    /// Read a bounded commit history. An absent revision means `HEAD`.
+    pub async fn get_history(
+        &self,
+        repository_id: &str,
+        revision: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<CommitSummaryView>, AppError> {
+        let root = self.repository_root(&RepositoryId::new(repository_id))?;
+        let revision = revision.unwrap_or("HEAD");
+        validate_revision(revision)?;
+        let limit = limit
+            .unwrap_or(DEFAULT_HISTORY_LIMIT)
+            .clamp(1, MAX_HISTORY_LIMIT);
+
+        let commits = self.engine.history(&root, revision, limit).await?;
+        Ok(commits.iter().map(CommitSummaryView::from_commit).collect())
+    }
+
+    /// Read a single-file diff from the staged index or working tree.
+    pub async fn get_file_diff(
+        &self,
+        repository_id: &str,
+        path: &str,
+        old_path: Option<&str>,
+        staged: bool,
+    ) -> Result<FileDiffView, AppError> {
+        let root = self.repository_root(&RepositoryId::new(repository_id))?;
+        let path = parse_relative_git_path("path", path)?;
+        let old_path = old_path
+            .map(|value| parse_relative_git_path("old_path", value))
+            .transpose()?;
+
+        let diff = self
+            .engine
+            .diff(&root, &path, old_path.as_ref(), staged)
+            .await?;
+        Ok(FileDiffView::from_diff(&path, staged, &diff))
+    }
+
+    /// Read the base, ours, and theirs index stages for a conflicted file and
+    /// an advisory check for leftover conflict markers in its worktree copy.
+    pub async fn get_conflict_details(
+        &self,
+        repository_id: &str,
+        path: &str,
+    ) -> Result<ConflictDetailsView, AppError> {
+        let root = self.repository_root(&RepositoryId::new(repository_id))?;
+        let path = parse_relative_git_path("path", path)?;
+        let details = self
+            .engine
+            .conflict_details(&root, &path)
+            .await?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict stages to inspect; refresh and try again"
+                    .into(),
+            })?;
+        Ok(ConflictDetailsView::from_details(&path, &details))
+    }
+
+    /// Replace the working-tree conflict file with either the ours or theirs
+    /// index stage. The Git index remains unmerged; the user must still review
+    /// the result and explicitly mark the file resolved.
+    pub async fn take_conflict_side(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        stage: ConflictStageViewKind,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let stage = match stage {
+            ConflictStageViewKind::Base => {
+                return Err(AppError::InvalidInput {
+                    field: "stage",
+                    message: "only the ours or theirs stage can be taken".into(),
+                });
+            }
+            ConflictStageViewKind::Ours => ConflictStage::Ours,
+            ConflictStageViewKind::Theirs => ConflictStage::Theirs,
+        };
+        let stage_label = match stage {
+            ConflictStage::Ours => "ours",
+            ConflictStage::Theirs => "theirs",
+            ConflictStage::Base => unreachable!("base was rejected above"),
+        };
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if !context
+            .status
+            .files
+            .iter()
+            .any(|change| change.path == path && change.conflicted)
+        {
+            return Err(AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict to take a side for".into(),
+            });
+        }
+        let details = self
+            .engine
+            .conflict_details(&context.root, &path)
+            .await?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict stages; refresh and try again".into(),
+            })?;
+        if !details.stages.iter().any(|entry| entry.stage == stage) {
+            return Err(AppError::InvalidInput {
+                field: "stage",
+                message: format!("the {stage_label} stage is not present for this conflict"),
+            });
+        }
+        self.engine
+            .take_conflict_side(&context.root, &path, stage)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Save UTF-8 editor text into one conflicted working-tree file.
+    ///
+    /// This changes only the file on disk: the index stays unmerged and a
+    /// separate Mark resolved is required. Before writing, the application
+    /// verifies the optimistic revision, that the path is still conflicted,
+    /// that its unmerged stages still exist, and that the worktree content
+    /// still matches the text the editor originally loaded. The last check is
+    /// needed because an external edit to a still-conflicted file does not
+    /// change `git status`, so an unchanged revision alone cannot detect it.
+    pub async fn save_conflict_worktree_file(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        expected_worktree_text: Option<&str>,
+        text: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        if text.contains('\0') {
+            return Err(AppError::InvalidInput {
+                field: "text",
+                message: "conflict editor text must not contain NUL bytes".into(),
+            });
+        }
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if !context
+            .status
+            .files
+            .iter()
+            .any(|change| change.path == path && change.conflicted)
+        {
+            return Err(AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict to edit".into(),
+            });
+        }
+        let details = self
+            .engine
+            .conflict_details(&context.root, &path)
+            .await?
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict stages; refresh and try again".into(),
+            })?;
+        let expected_matches = match expected_worktree_text {
+            Some(expected) => {
+                details.worktree_present
+                    && details.worktree_content.as_deref() == Some(expected.as_bytes())
+            }
+            None => !details.worktree_present,
+        };
+        if !expected_matches {
+            let actual = self.update_snapshot(&context.id, &context.status)?;
+            return Err(AppError::StaleState {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        self.engine
+            .write_conflict_worktree_file(&context.root, &path, text)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Stage the current working-tree state for one change entry.
+    ///
+    /// This first write slice is file-level. It stages all current unstaged
+    /// content for the path, including the old path of a rename. It does not
+    /// preserve an older staged subset of the same file. Line-level selection
+    /// arrives with the partial-staging slice.
+    pub async fn stage_file(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let change = context
+            .status
+            .files
+            .iter()
+            .find(|change| change.path == path && change.unstaged && !change.conflicted)
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unstaged changes to stage".into(),
+            })?;
+        let paths = paths_for_change(change);
+
+        self.engine.stage(&context.root, &paths).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Remove all staged entries for one change entry, keeping the worktree.
+    pub async fn unstage_file(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let change = context
+            .status
+            .files
+            .iter()
+            .find(|change| change.path == path && change.staged && !change.conflicted)
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no staged changes to unstage".into(),
+            })?;
+        let paths = paths_for_change(change);
+        let unborn = context.status.branch.unborn;
+
+        self.engine.unstage(&context.root, &paths, unborn).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Stage one hunk from the unstaged diff of a modified text file.
+    ///
+    /// `expected_diff_fingerprint` is the token of the diff the user saw. The
+    /// application re-reads the diff before applying anything and rejects a
+    /// mismatch instead of selecting a different hunk from changed content.
+    pub async fn stage_hunk(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        hunk_index: usize,
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.stage_hunks(
+            repository_id,
+            expected_revision,
+            path,
+            &[hunk_index],
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    /// Stage several hunks from the unstaged diff of a modified text file in
+    /// one patch. Indices may be supplied in any order; duplicates collapse.
+    pub async fn stage_hunks(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        hunk_indices: &[usize],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.apply_hunk_change(
+            repository_id,
+            expected_revision,
+            path,
+            false,
+            hunk_indices,
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    /// Unstage one hunk from the staged diff of a modified text file.
+    ///
+    /// This applies the selected staged hunk in reverse to the index and never
+    /// changes the working-tree file.
+    pub async fn unstage_hunk(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        hunk_index: usize,
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.unstage_hunks(
+            repository_id,
+            expected_revision,
+            path,
+            &[hunk_index],
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    /// Unstage several hunks from the staged diff in one reverse patch.
+    pub async fn unstage_hunks(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        hunk_indices: &[usize],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.apply_hunk_change(
+            repository_id,
+            expected_revision,
+            path,
+            true,
+            hunk_indices,
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    /// Stage selected added/removed lines from the unstaged diff of a
+    /// modified text file in one patch. Indices may be supplied in any order;
+    /// duplicates collapse.
+    pub async fn stage_lines(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        line_selections: &[DiffLineSelection],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.apply_line_change(
+            repository_id,
+            expected_revision,
+            path,
+            false,
+            line_selections,
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    /// Unstage selected added/removed lines from the staged diff in one
+    /// patch, leaving unselected staged lines and the working tree untouched.
+    pub async fn unstage_lines(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        line_selections: &[DiffLineSelection],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.apply_line_change(
+            repository_id,
+            expected_revision,
+            path,
+            true,
+            line_selections,
+            expected_diff_fingerprint,
+        )
+        .await
+    }
+
+    async fn apply_hunk_change(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        source_staged: bool,
+        hunk_indices: &[usize],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let mut hunk_indices = hunk_indices.to_vec();
+        hunk_indices.sort_unstable();
+        hunk_indices.dedup();
+        if hunk_indices.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "hunk",
+                message: "choose at least one hunk".into(),
+            });
+        }
+        let (context, path, old_path, view) = self
+            .prepare_partial_change(
+                repository_id,
+                expected_revision,
+                path,
+                source_staged,
+                expected_diff_fingerprint,
+                "hunk",
+            )
+            .await?;
+        if let Some(index) = hunk_indices
+            .iter()
+            .find(|index| **index >= view.hunks.len())
+        {
+            return Err(AppError::InvalidInput {
+                field: "hunk",
+                message: format!(
+                    "hunk {} is no longer available; refresh and try again",
+                    index + 1
+                ),
+            });
+        }
+        self.engine
+            .apply_hunks(
+                &context.root,
+                &path,
+                old_path.as_ref(),
+                source_staged,
+                &hunk_indices,
+            )
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    async fn apply_line_change(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        source_staged: bool,
+        line_selections: &[DiffLineSelection],
+        expected_diff_fingerprint: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let mut selections = line_selections.to_vec();
+        selections.sort_unstable();
+        selections.dedup();
+        if selections.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "line",
+                message: "choose at least one added or removed line".into(),
+            });
+        }
+        let (context, path, old_path, view) = self
+            .prepare_partial_change(
+                repository_id,
+                expected_revision,
+                path,
+                source_staged,
+                expected_diff_fingerprint,
+                "line",
+            )
+            .await?;
+        for selection in &selections {
+            let Some(hunk) = view.hunks.get(selection.hunk_index) else {
+                return Err(AppError::InvalidInput {
+                    field: "line",
+                    message: format!(
+                        "hunk {} is no longer available; refresh and try again",
+                        selection.hunk_index + 1
+                    ),
+                });
+            };
+            let Some(line) = hunk.lines.get(selection.line_index) else {
+                return Err(AppError::InvalidInput {
+                    field: "line",
+                    message: format!(
+                        "line {} in hunk {} is no longer available; refresh and try again",
+                        selection.line_index + 1,
+                        selection.hunk_index + 1
+                    ),
+                });
+            };
+            if !matches!(
+                line.kind,
+                DiffLineKindView::Addition | DiffLineKindView::Deletion
+            ) {
+                return Err(AppError::InvalidInput {
+                    field: "line",
+                    message:
+                        "only added or removed lines can be selected; context lines and newline notes cannot be staged"
+                            .into(),
+                });
+            }
+        }
+        if line_selection_changes_no_newline_boundary(&view, source_staged, &selections) {
+            return Err(AppError::InvalidInput {
+                field: "line",
+                message:
+                    "this line selection cannot be applied alone because it changes an unselected no-final-newline boundary; include the other change on that boundary or select the whole hunk"
+                        .into(),
+            });
+        }
+        self.engine
+            .apply_lines(
+                &context.root,
+                &path,
+                old_path.as_ref(),
+                source_staged,
+                &selections,
+            )
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    async fn prepare_partial_change(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+        source_staged: bool,
+        expected_diff_fingerprint: &str,
+        selection_field: &'static str,
+    ) -> Result<(WriteContext, GitPath, Option<GitPath>, FileDiffView), AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let side = if source_staged { "staged" } else { "unstaged" };
+        let change = context
+            .status
+            .files
+            .iter()
+            .find(|change| {
+                change.path == path
+                    && !change.conflicted
+                    && if source_staged {
+                        change.staged
+                    } else {
+                        change.unstaged
+                    }
+            })
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: format!("file has no {side} changes to select from"),
+            })?;
+        if change.kind != FileChangeKind::Modified {
+            return Err(AppError::InvalidInput {
+                field: "path",
+                message: "hunk- and line-level staging are only available for modified text files"
+                    .into(),
+            });
+        }
+        let old_path = change.original_path.clone();
+        let diff = self
+            .engine
+            .diff(&context.root, &path, old_path.as_ref(), source_staged)
+            .await?;
+        let view = FileDiffView::from_diff(&path, source_staged, &diff);
+        if view.is_binary {
+            return Err(AppError::InvalidInput {
+                field: "path",
+                message: "binary diffs do not support hunk- or line-level staging".into(),
+            });
+        }
+        if view.diff_fingerprint() != expected_diff_fingerprint {
+            return Err(AppError::InvalidInput {
+                field: selection_field,
+                message: format!(
+                    "the file diff changed since it was loaded; refresh and select the {selection_field} again"
+                ),
+            });
+        }
+        Ok((context, path, old_path, view))
+    }
+
+    /// Discard unstaged working-tree changes for one change entry.
+    ///
+    /// This restores tracked content from the index, so any staged subset is
+    /// preserved. An untracked file is removed. The operation is destructive
+    /// only to unstaged content, requires the current revision and repository
+    /// status, and always publishes a fresh snapshot afterwards. Renamed and
+    /// copied entries are rejected in this slice because restoring both sides
+    /// safely needs a dedicated design.
+    pub async fn discard_unstaged_file(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let change = context
+            .status
+            .files
+            .iter()
+            .find(|change| change.path == path && change.unstaged && !change.conflicted)
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unstaged changes to discard".into(),
+            })?;
+        if change
+            .original_path
+            .as_ref()
+            .is_some_and(|original_path| original_path != &change.path)
+        {
+            return Err(AppError::InvalidInput {
+                field: "path",
+                message:
+                    "discarding unstaged changes for renamed or copied files is not supported yet"
+                        .into(),
+            });
+        }
+        let untracked = change.kind == FileChangeKind::Untracked;
+        let paths = paths_for_change(change);
+
+        self.engine
+            .discard_worktree(&context.root, &paths, untracked)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Create a local branch at HEAD and switch to it.
+    pub async fn create_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        branch_name: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let branch_name = branch_name.trim();
+        validate_branch_name(branch_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before creating another branch".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "change branches"));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        if branches
+            .iter()
+            .any(|branch| branch.kind == BranchKind::Local && branch.name == branch_name)
+        {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "a local branch with this name already exists".into(),
+            });
+        }
+        self.engine
+            .create_branch(&context.root, branch_name)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Switch to an existing local branch.
+    ///
+    /// Git decides whether uncommitted changes can be carried safely; a
+    /// checkout conflict is returned as an ordinary Git failure and the write
+    /// is never retried. Remote branches are read-only in this slice.
+    pub async fn switch_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let short_name = local_branch_short_name(full_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "change branches"));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "the local branch no longer exists; refresh and try again".into(),
+            });
+        };
+        if branch.kind != BranchKind::Local {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "only local branches can be checked out".into(),
+            });
+        }
+        if branch.is_head {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "this branch is already current".into(),
+            });
+        }
+        self.engine.switch_branch(&context.root, short_name).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Safely delete a non-current local branch.
+    ///
+    /// `git branch -d` refuses branches that are not fully merged and branches
+    /// checked out in another worktree. The former is reported as a Git failure;
+    /// neither case is force-deleted.
+    pub async fn delete_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let short_name = local_branch_short_name(full_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "change branches"));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "the local branch no longer exists; refresh and try again".into(),
+            });
+        };
+        if branch.kind != BranchKind::Local {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "only local branches can be deleted".into(),
+            });
+        }
+        if branch.is_head
+            || (!context.status.branch.detached
+                && context.status.branch.head.as_deref() == Some(short_name))
+        {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "cannot delete the current branch".into(),
+            });
+        }
+        self.engine.delete_branch(&context.root, short_name).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Merge a local branch into the current branch.
+    ///
+    /// A conflict leaves Git's merge state in place and returns the Git command
+    /// failure. The caller refreshes to see `operation == Merge` and the
+    /// conflicted files before resolving, continuing, or aborting.
+    pub async fn merge_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let short_name = local_branch_short_name(full_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before merging branches".into(),
+            });
+        }
+        if context.status.branch.detached {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "check out a branch before merging".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "start a merge"));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "the local branch no longer exists; refresh and try again".into(),
+            });
+        };
+        if branch.kind != BranchKind::Local {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "only local branches can be merged".into(),
+            });
+        }
+        if branch.is_head || context.status.branch.head.as_deref() == Some(short_name) {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "cannot merge a branch into itself".into(),
+            });
+        }
+        self.engine.merge_branch(&context.root, short_name).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Start a rebase of the current branch onto another local branch.
+    ///
+    /// Git owns the rebase. A conflict is returned as a Git command failure
+    /// after leaving the paused rebase state behind; the caller refreshes to
+    /// show `operation == Rebase` and its Continue/Abort actions.
+    pub async fn rebase_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+    ) -> Result<RepositoryView, AppError> {
+        self.rebase_branch_with_empty_mode(
+            repository_id,
+            expected_revision,
+            full_name,
+            RebaseEmptyMode::Drop,
+        )
+        .await
+    }
+
+    /// Start a rebase with the selected handling for commits that become empty.
+    /// `Keep` and `Stop` reapply clean cherry-picks so that the selected mode
+    /// also covers commits Git recognizes as already upstream. A stop leaves a
+    /// clean paused rebase that `keep_empty_rebase_commit` can preserve, while
+    /// ordinary Continue drops the empty pick.
+    pub async fn rebase_branch_with_empty_mode(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+        empty_mode: RebaseEmptyMode,
+    ) -> Result<RepositoryView, AppError> {
+        let short_name = local_branch_short_name(full_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before rebasing".into(),
+            });
+        }
+        if context.status.branch.detached {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "check out a branch before rebasing".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "start a rebase"));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "the local branch no longer exists; refresh and try again".into(),
+            });
+        };
+        if branch.kind != BranchKind::Local {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "only local branches can be used as rebase targets".into(),
+            });
+        }
+        if branch.is_head || context.status.branch.head.as_deref() == Some(short_name) {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "cannot rebase a branch onto itself".into(),
+            });
+        }
+        self.engine
+            .rebase_branch(&context.root, short_name, empty_mode)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Start a cherry-pick of one existing commit onto the current branch.
+    ///
+    /// A conflict leaves Git's cherry-pick state behind and returns the Git
+    /// failure. Merge commits need a mainline parent choice, which this slice
+    /// does not offer, so they are rejected before invoking Git. With
+    /// `allow_empty`, an initially empty commit is kept by Git instead of
+    /// failing with its empty-commit guidance.
+    pub async fn cherry_pick_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        oid: &str,
+        allow_empty: bool,
+    ) -> Result<RepositoryView, AppError> {
+        let oids = [oid.to_owned()];
+        self.cherry_pick_commits(repository_id, expected_revision, &oids, allow_empty)
+            .await
+    }
+
+    /// Cherry-pick a validated oldest-to-newest chain of commits.
+    ///
+    /// Every OID must be a full hexadecimal commit id, every commit must be a
+    /// non-merge commit, and each following commit must have the previous one
+    /// as its single parent. This is the exact contiguous range produced by
+    /// the history range selection; arbitrary OID lists are not accepted.
+    /// A conflict in any commit leaves Git's sequencer paused for the existing
+    /// Continue/Skip/Quit/Abort controls.
+    pub async fn cherry_pick_commits(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        oids: &[String],
+        allow_empty: bool,
+    ) -> Result<RepositoryView, AppError> {
+        if oids.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "commits",
+                message: "choose at least one commit to cherry-pick".into(),
+            });
+        }
+        if oids.len() > MAX_CHERRY_PICK_RANGE {
+            return Err(AppError::InvalidInput {
+                field: "commits",
+                message: format!(
+                    "a cherry-pick range is limited to {MAX_CHERRY_PICK_RANGE} commits"
+                ),
+            });
+        }
+        for oid in oids {
+            validate_commit_oid(oid)?;
+        }
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before cherry-picking a commit".into(),
+            });
+        }
+        if context.status.branch.detached {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "check out a branch before cherry-picking".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(
+                operation,
+                "start a cherry-pick",
+            ));
+        }
+        let mut previous: Option<&str> = None;
+        for oid in oids {
+            let commits = self.engine.history(&context.root, oid, 1).await?;
+            let Some(commit) = commits.first() else {
+                return Err(AppError::InvalidInput {
+                    field: "commit",
+                    message: "the selected commit could not be resolved".into(),
+                });
+            };
+            if commit.parent_oids.len() > 1 {
+                return Err(AppError::InvalidInput {
+                    field: "commit",
+                    message:
+                        "cherry-picking merge commits is not supported; choose a non-merge commit"
+                            .into(),
+                });
+            }
+            if let Some(previous_oid) = previous
+                && (commit.parent_oids.len() != 1 || commit.parent_oids[0] != previous_oid)
+            {
+                return Err(AppError::InvalidInput {
+                    field: "commits",
+                    message: "the selected cherry-pick commits must form one contiguous oldest-to-newest chain".into(),
+                });
+            }
+            previous = Some(oid.as_str());
+        }
+        self.engine
+            .cherry_pick_commits(&context.root, oids, allow_empty)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Start a revert of one existing commit on the current branch.
+    ///
+    /// Merge commits need an explicit mainline parent and are rejected before
+    /// invoking Git. A conflict leaves the ordinary paused revert state for
+    /// Continue/Abort.
+    pub async fn revert_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        oid: &str,
+    ) -> Result<RepositoryView, AppError> {
+        validate_commit_oid(oid)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before reverting a commit".into(),
+            });
+        }
+        if context.status.branch.detached {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "check out a branch before reverting".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "start a revert"));
+        }
+        let commits = self.engine.history(&context.root, oid, 1).await?;
+        let Some(commit) = commits.first() else {
+            return Err(AppError::InvalidInput {
+                field: "commit",
+                message: "the selected commit could not be resolved".into(),
+            });
+        };
+        if commit.parent_oids.len() > 1 {
+            return Err(AppError::InvalidInput {
+                field: "commit",
+                message: "reverting merge commits requires a mainline parent and is not supported"
+                    .into(),
+            });
+        }
+        self.engine.revert_commit(&context.root, oid).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Continue whichever Git operation is currently paused.
+    ///
+    /// All operation types share the conflict guard: while any conflicted file
+    /// remains, Git is not invoked. A command failure (for example when a later
+    /// commit in a rebase or cherry-pick sequence also conflicts) is returned
+    /// as-is; the caller refreshes to observe the new state and never retries
+    /// automatically.
+    pub async fn continue_operation(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        self.continue_operation_checked(repository_id, expected_revision, None)
+            .await
+    }
+
+    /// Continue only a paused merge. Kept as a narrow use case for callers that
+    /// must not accidentally advance a rebase, cherry-pick, or revert sequence.
+    pub async fn continue_merge(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        self.continue_operation_checked(
+            repository_id,
+            expected_revision,
+            Some(RepositoryOperation::Merge),
+        )
+        .await
+    }
+
+    async fn continue_operation_checked(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        required: Option<RepositoryOperation>,
+    ) -> Result<RepositoryView, AppError> {
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let operation = require_operation(
+            self.engine.operation_state(&context.root).await?,
+            required,
+            "continue",
+        )?;
+        let conflict_count = context
+            .status
+            .files
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        if conflict_count > 0 {
+            return Err(AppError::ConflictedChanges {
+                count: conflict_count,
+            });
+        }
+        self.engine
+            .continue_operation(&context.root, operation)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Keep the commit at a clean empty-commit rebase stop, then continue.
+    ///
+    /// Git stops with the empty pick not yet committed. The adapter first
+    /// creates an empty commit reusing the stopped commit's message and author,
+    /// then runs the normal rebase Continue. This action is deliberately narrow: it is
+    /// rejected unless Git is paused at an empty commit with no unresolved
+    /// conflicts. A later conflict in the remaining sequence is returned as a
+    /// normal Git command failure and observed by refreshing the view.
+    pub async fn keep_empty_rebase_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        require_operation(
+            self.engine.operation_state(&context.root).await?,
+            Some(RepositoryOperation::Rebase),
+            "keep the empty commit",
+        )?;
+        let pause = self.engine.rebase_pause_state(&context.root).await?;
+        if pause.map(|pause| pause.kind) != Some(RebasePauseKind::EmptyCommit) {
+            return Err(AppError::InvalidInput {
+                field: "operation",
+                message:
+                    "keep empty commit is only available when the rebase is stopped at an empty commit"
+                        .into(),
+            });
+        }
+        let conflict_count = context
+            .status
+            .files
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        if conflict_count > 0 {
+            return Err(AppError::ConflictedChanges {
+                count: conflict_count,
+            });
+        }
+        self.engine.keep_empty_rebase_commit(&context.root).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Replace the commit message at a paused reword step, then continue.
+    ///
+    /// The message is trimmed and must not be empty. The use case is only
+    /// available while Git is paused at `RebasePauseKind::Reword` with no
+    /// unresolved conflicts; the adapter amends only the commit message (not
+    /// its tree or author), then the normal Rebase Continue path resumes. A
+    /// later conflict in the sequence is returned as a Git command failure and
+    /// observed by refreshing the view, exactly like Continue.
+    pub async fn reword_paused_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        message: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "message",
+                message: "reword message must not be empty".into(),
+            });
+        }
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        require_operation(
+            self.engine.operation_state(&context.root).await?,
+            Some(RepositoryOperation::Rebase),
+            "apply the reword message",
+        )?;
+        let pause = self.engine.rebase_pause_state(&context.root).await?;
+        if pause.as_ref().map(|pause| pause.kind) != Some(RebasePauseKind::Reword) {
+            return Err(AppError::InvalidInput {
+                field: "operation",
+                message: "a new message can only be applied at a paused reword step".into(),
+            });
+        }
+        let conflict_count = context
+            .status
+            .files
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        if conflict_count > 0 {
+            return Err(AppError::ConflictedChanges {
+                count: conflict_count,
+            });
+        }
+        self.engine
+            .amend_reword_commit(&context.root, message)
+            .await?;
+        self.engine
+            .continue_operation(&context.root, RepositoryOperation::Rebase)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Abort whichever Git operation is currently paused and restore the
+    /// pre-operation worktree and HEAD.
+    pub async fn abort_operation(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        self.abort_operation_checked(repository_id, expected_revision, None)
+            .await
+    }
+
+    /// Abort only a paused merge.
+    pub async fn abort_merge(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        self.abort_operation_checked(
+            repository_id,
+            expected_revision,
+            Some(RepositoryOperation::Merge),
+        )
+        .await
+    }
+
+    async fn abort_operation_checked(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        required: Option<RepositoryOperation>,
+    ) -> Result<RepositoryView, AppError> {
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let operation = require_operation(
+            self.engine.operation_state(&context.root).await?,
+            required,
+            "abort",
+        )?;
+        self.engine
+            .abort_operation(&context.root, operation)
+            .await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Skip the current step of a paused rebase, cherry-pick, or revert.
+    ///
+    /// Unlike Continue, this is allowed while conflicts remain: the purpose is
+    /// to drop the current patch and let Git try the next step. Git may pause
+    /// again on a later conflict; that error is returned after the normal view
+    /// refresh path. Merge has no skip action and is rejected before Git runs.
+    /// Edit, reword, and break rebase pauses also reject Skip: Git's `--skip`
+    /// does not drop the commit there, so Continue or Abort are the accurate
+    /// controls.
+    pub async fn skip_operation(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let operation = require_operation(
+            self.engine.operation_state(&context.root).await?,
+            None,
+            "skip",
+        )?;
+        if operation == RepositoryOperation::Merge {
+            return Err(AppError::InvalidInput {
+                field: "operation",
+                message: "skip is only available for a paused rebase, cherry-pick, or revert"
+                    .into(),
+            });
+        }
+        if operation == RepositoryOperation::Rebase
+            && self
+                .engine
+                .rebase_pause_state(&context.root)
+                .await?
+                .is_some_and(|pause| {
+                    matches!(
+                        pause.kind,
+                        RebasePauseKind::Edit | RebasePauseKind::Reword | RebasePauseKind::Break
+                    )
+                })
+        {
+            return Err(AppError::InvalidInput {
+                field: "operation",
+                message: "skip is unavailable at an edit, reword, or break rebase pause because Git's --skip does not drop the current commit there; use Continue or Abort".into(),
+            });
+        }
+        self.engine.skip_operation(&context.root, operation).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Clear the paused operation state without restoring the pre-operation
+    /// index or working tree. Conflicts and staged changes remain in place;
+    /// for a rebase HEAD also stays detached at its current commit.
+    pub async fn quit_operation(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<RepositoryView, AppError> {
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let operation = require_operation(
+            self.engine.operation_state(&context.root).await?,
+            None,
+            "quit",
+        )?;
+        self.engine.quit_operation(&context.root, operation).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Stage the current worktree content for one unresolved conflict entry.
+    ///
+    /// This is intentionally explicit: the UI must tell the user to remove
+    /// conflict markers before marking a file resolved. Git's index is updated
+    /// by `git add`; the in-progress operation is not committed automatically.
+    pub async fn mark_conflict_resolved(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        path: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let path = parse_relative_git_path("path", path)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let change = context
+            .status
+            .files
+            .iter()
+            .find(|change| change.path == path && change.conflicted)
+            .ok_or_else(|| AppError::InvalidInput {
+                field: "path",
+                message: "file has no unresolved conflict to mark resolved".into(),
+            })?;
+        let paths = paths_for_change(change);
+        self.engine.stage(&context.root, &paths).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Commit the currently staged index.
+    ///
+    /// The message is passed to Git via stdin. A conflicting, stale, empty, or
+    /// no-op commit is rejected before spawning Git. A repository with a paused
+    /// merge, rebase, cherry-pick, or revert is also rejected: that operation
+    /// must use its explicit Continue path instead of a generic commit. This
+    /// method never retries a failed commit; after any failure the shell should
+    /// refresh the view and let the user decide what to do.
+    pub async fn commit_changes(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        message: &str,
+        amend: bool,
+    ) -> Result<CommitResultView, AppError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "message",
+                message: "commit message must not be empty".into(),
+            });
+        }
+
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "create a commit"));
+        }
+        let conflict_count = context
+            .status
+            .files
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        if conflict_count > 0 {
+            return Err(AppError::ConflictedChanges {
+                count: conflict_count,
+            });
+        }
+        if amend && context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "amend",
+                message: "cannot amend before the first commit".into(),
+            });
+        }
+        if !amend && !context.status.files.iter().any(|change| change.staged) {
+            return Err(AppError::NothingToCommit);
+        }
+
+        let outcome = self.engine.commit(&context.root, message, amend).await?;
+        let repository = self.publish_snapshot(&context.id, &context.root).await?;
+        Ok(CommitResultView::new(&outcome, repository))
+    }
+
+    async fn lock_and_validate(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+    ) -> Result<WriteContext, AppError> {
+        let id = RepositoryId::new(repository_id);
+        let root = self.repository_root(&id)?;
+        let key = self.engine.repository_key(&root).await?;
+        let guard = self.coordinator.acquire(&key).await;
+
+        let (record_revision, record_status) = {
+            let repositories = self.repositories.read().map_err(|_| AppError::Internal {
+                message: "repository registry lock is poisoned".into(),
+            })?;
+            let record = repositories
+                .get(&id)
+                .ok_or_else(|| AppError::RepositoryNotFound(id.clone()))?;
+            (record.revision, record.status.clone())
+        };
+
+        if record_revision != expected_revision {
+            return Err(AppError::StaleState {
+                expected: expected_revision,
+                actual: record_revision,
+            });
+        }
+
+        // Git can be changed by another tool without bumping our revision.
+        // Compare a fresh status before writing; if it moved, publish the new
+        // snapshot so the UI can refresh and ask the user to retry.
+        let status = self.engine.status(&root).await?;
+        if status != record_status {
+            let actual = self.update_snapshot(&id, &status)?;
+            return Err(AppError::StaleState {
+                expected: expected_revision,
+                actual,
+            });
+        }
+
+        Ok(WriteContext {
+            id,
+            root,
+            status,
+            _guard: guard,
+        })
+    }
+
+    async fn publish_snapshot(
+        &self,
+        id: &RepositoryId,
+        root: &RepositoryRoot,
+    ) -> Result<RepositoryView, AppError> {
+        let status = self.engine.status(root).await?;
+        let revision = self.update_snapshot(id, &status)?;
+        self.build_view(id, revision, root, &status).await
+    }
+
+    async fn build_view(
+        &self,
+        id: &RepositoryId,
+        revision: u32,
+        root: &RepositoryRoot,
+        status: &WorkingDirectoryStatus,
+    ) -> Result<RepositoryView, AppError> {
+        let mut view = RepositoryView::from_snapshot(id, revision, root, status);
+        let operation = self.engine.operation_state(root).await?;
+        view.operation = operation.map(RepositoryOperationView::from);
+        if operation == Some(RepositoryOperation::Rebase) {
+            let mut pause = self
+                .engine
+                .rebase_pause_state(root)
+                .await?
+                .unwrap_or(RebasePause {
+                    kind: RebasePauseKind::Other,
+                    commit_oid: None,
+                    subject: None,
+                    message: None,
+                });
+            if status.files.iter().any(|change| change.conflicted) {
+                pause.kind = RebasePauseKind::Conflict;
+            }
+            view.rebase_pause = Some(RebasePauseView::from(pause));
+        }
+        Ok(view)
+    }
+
+    fn repository_root(&self, id: &RepositoryId) -> Result<RepositoryRoot, AppError> {
+        self.repositories
+            .read()
+            .map_err(|_| AppError::Internal {
+                message: "repository registry lock is poisoned".into(),
+            })?
+            .get(id)
+            .map(|record| record.root.clone())
+            .ok_or_else(|| AppError::RepositoryNotFound(id.clone()))
+    }
+
+    fn register_snapshot(
+        &self,
+        root: RepositoryRoot,
+        status: WorkingDirectoryStatus,
+    ) -> Result<(RepositoryId, u32), AppError> {
+        let mut repositories = self.repositories.write().map_err(|_| AppError::Internal {
+            message: "repository registry lock is poisoned".into(),
+        })?;
+
+        if let Some((id, record)) = repositories
+            .iter_mut()
+            .find(|(_, record)| record.root == root)
+        {
+            record.revision = record.revision.saturating_add(1);
+            record.status = status;
+            return Ok((id.clone(), record.revision));
+        }
+
+        let id = RepositoryId::new(Uuid::new_v4().to_string());
+        repositories.insert(
+            id.clone(),
+            RepositoryRecord {
+                root,
+                revision: 1,
+                status,
+            },
+        );
+        Ok((id, 1))
+    }
+
+    fn update_snapshot(
+        &self,
+        id: &RepositoryId,
+        status: &WorkingDirectoryStatus,
+    ) -> Result<u32, AppError> {
+        let mut repositories = self.repositories.write().map_err(|_| AppError::Internal {
+            message: "repository registry lock is poisoned".into(),
+        })?;
+        let record = repositories
+            .get_mut(id)
+            .ok_or_else(|| AppError::RepositoryNotFound(id.clone()))?;
+        record.status = status.clone();
+        record.revision = record.revision.saturating_add(1);
+        Ok(record.revision)
+    }
+}
+
+fn paths_for_change(change: &FileChange) -> Vec<GitPath> {
+    let mut paths = vec![change.path.clone()];
+    if let Some(original_path) = &change.original_path
+        && original_path != &change.path
+    {
+        paths.push(original_path.clone());
+    }
+    paths
+}
+
+fn validate_revision(revision: &str) -> Result<(), AppError> {
+    if revision.is_empty()
+        || revision.starts_with('-')
+        || revision.contains('\0')
+        || revision.chars().any(char::is_control)
+    {
+        return Err(AppError::InvalidInput {
+            field: "revision",
+            message: "revision must be a non-option Git revision without control characters".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_commit_oid(oid: &str) -> Result<(), AppError> {
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AppError::InvalidInput {
+            field: "commit",
+            message: "commit id must be a full hexadecimal Git object id".into(),
+        });
+    }
+    Ok(())
+}
+
+/// `git check-ref-format --branch` equivalent for local branch names. Keeping
+/// this at the application boundary means malformed input never reaches
+/// `git switch -c` as an option-like argument.
+fn validate_branch_name(name: &str) -> Result<(), AppError> {
+    let invalid = |message: &str| AppError::InvalidInput {
+        field: "branch",
+        message: message.into(),
+    };
+    if name.is_empty() {
+        return Err(invalid("branch name must not be empty"));
+    }
+    if name == "@" || name.starts_with('-') || name.ends_with('.') {
+        return Err(invalid("branch name is not a valid Git branch name"));
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.contains("//") || name.contains("..") {
+        return Err(invalid("branch name is not a valid Git branch name"));
+    }
+    if name.contains("@{")
+        || name
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+        || name
+            .chars()
+            .any(|character| matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Err(invalid("branch name is not a valid Git branch name"));
+    }
+    if name.split('/').any(|component| {
+        component.is_empty() || component.starts_with('.') || component.ends_with(".lock")
+    }) {
+        return Err(invalid("branch name is not a valid Git branch name"));
+    }
+    Ok(())
+}
+
+fn local_branch_short_name(full_name: &str) -> Result<&str, AppError> {
+    let Some(name) = full_name.strip_prefix("refs/heads/") else {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "only local branches can be changed".into(),
+        });
+    };
+    validate_branch_name(name)?;
+    Ok(name)
+}
+
+fn operation_in_progress_error(operation: RepositoryOperation, action: &str) -> AppError {
+    AppError::InvalidInput {
+        field: "operation",
+        message: format!(
+            "cannot {action} while a {} is in progress",
+            operation.label()
+        ),
+    }
+}
+
+fn require_operation(
+    operation: Option<RepositoryOperation>,
+    required: Option<RepositoryOperation>,
+    action: &str,
+) -> Result<RepositoryOperation, AppError> {
+    match (operation, required) {
+        (Some(actual), Some(expected)) if actual != expected => Err(AppError::InvalidInput {
+            field: "operation",
+            message: format!(
+                "cannot {action} {}: a {} is in progress",
+                expected.label(),
+                actual.label()
+            ),
+        }),
+        (Some(actual), _) => Ok(actual),
+        (None, Some(expected)) => Err(AppError::InvalidInput {
+            field: "operation",
+            message: format!(
+                "cannot {action} {}: no {} is in progress",
+                expected.label(),
+                expected.label()
+            ),
+        }),
+        (None, None) => Err(AppError::InvalidInput {
+            field: "operation",
+            message: format!("cannot {action}: no Git operation is in progress"),
+        }),
+    }
+}
+
+fn line_selection_changes_no_newline_boundary(
+    view: &FileDiffView,
+    source_staged: bool,
+    selections: &[DiffLineSelection],
+) -> bool {
+    for (hunk_index, hunk) in view.hunks.iter().enumerate() {
+        let mut old_closed = false;
+        let mut new_closed = false;
+        let mut previous_emitted_prefix = None;
+        let mut previous_kept = false;
+        for (line_index, line) in hunk.lines.iter().enumerate() {
+            if line.kind == DiffLineKindView::Note {
+                if previous_kept {
+                    match previous_emitted_prefix {
+                        Some(b' ') => {
+                            old_closed = true;
+                            new_closed = true;
+                        }
+                        Some(b'-') => old_closed = true,
+                        Some(b'+') => new_closed = true,
+                        _ => {}
+                    }
+                }
+                previous_kept = false;
+                continue;
+            }
+            let selected = selections
+                .binary_search(&DiffLineSelection {
+                    hunk_index,
+                    line_index,
+                })
+                .is_ok();
+            let prefix = match (line.kind, source_staged, selected) {
+                (DiffLineKindView::Context, _, _) => Some(b' '),
+                (DiffLineKindView::Addition, false, true) => Some(b'+'),
+                (DiffLineKindView::Addition, false, false) => None,
+                (DiffLineKindView::Addition, true, true) => Some(b'-'),
+                (DiffLineKindView::Addition, true, false) => Some(b' '),
+                (DiffLineKindView::Deletion, false, true) => Some(b'-'),
+                (DiffLineKindView::Deletion, false, false) => Some(b' '),
+                (DiffLineKindView::Deletion, true, true) => Some(b'+'),
+                (DiffLineKindView::Deletion, true, false) => None,
+                (DiffLineKindView::Note, _, _) => None,
+            };
+            if let Some(prefix) = prefix {
+                let touches_old = prefix == b' ' || prefix == b'-';
+                let touches_new = prefix == b' ' || prefix == b'+';
+                if (touches_old && old_closed) || (touches_new && new_closed) {
+                    return true;
+                }
+                previous_emitted_prefix = Some(prefix);
+                previous_kept = true;
+            } else {
+                previous_kept = false;
+            }
+        }
+    }
+    false
+}
+
+fn parse_relative_git_path(field: &'static str, value: &str) -> Result<GitPath, AppError> {
+    let is_safe = !value.is_empty()
+        && !value.starts_with('/')
+        && !value.contains('\0')
+        && value
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+
+    if !is_safe {
+        return Err(AppError::InvalidInput {
+            field,
+            message: "path must be relative to the repository and contain no '.' or '..' segments"
+                .into(),
+        });
+    }
+
+    Ok(GitPath::from_bytes(value.as_bytes().to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use ghd_domain::{
+        BranchKind, BranchRef, BranchState, CommitOutcome, CommitSummary, DiffHunk, DiffLine,
+        DiffLineKind, FileDiff, RepositoryKey,
+    };
+    use std::path::PathBuf;
+
+    use crate::GitError;
+
+    struct FakeGitEngine {
+        root: RepositoryRoot,
+        status: WorkingDirectoryStatus,
+        branches: Vec<BranchRef>,
+        history: Vec<CommitSummary>,
+        diff: FileDiff,
+    }
+
+    #[async_trait]
+    impl GitEngine for FakeGitEngine {
+        async fn discover(&self, _path: &Path) -> Result<RepositoryRoot, GitError> {
+            Ok(self.root.clone())
+        }
+
+        async fn status(&self, _root: &RepositoryRoot) -> Result<WorkingDirectoryStatus, GitError> {
+            Ok(self.status.clone())
+        }
+
+        async fn branches(&self, _root: &RepositoryRoot) -> Result<Vec<BranchRef>, GitError> {
+            Ok(self.branches.clone())
+        }
+
+        async fn history(
+            &self,
+            _root: &RepositoryRoot,
+            _revision: &str,
+            _limit: u32,
+        ) -> Result<Vec<CommitSummary>, GitError> {
+            Ok(self.history.clone())
+        }
+
+        async fn diff(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+            _old_path: Option<&GitPath>,
+            _staged: bool,
+        ) -> Result<FileDiff, GitError> {
+            Ok(self.diff.clone())
+        }
+
+        async fn conflict_details(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+        ) -> Result<Option<ghd_domain::ConflictDetails>, GitError> {
+            Ok(None)
+        }
+
+        async fn take_conflict_side(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+            _stage: ConflictStage,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn write_conflict_worktree_file(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+            _content: &str,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn repository_key(&self, root: &RepositoryRoot) -> Result<RepositoryKey, GitError> {
+            Ok(RepositoryKey::new(root.as_path()))
+        }
+
+        async fn stage(&self, _root: &RepositoryRoot, _paths: &[GitPath]) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn unstage(
+            &self,
+            _root: &RepositoryRoot,
+            _paths: &[GitPath],
+            _unborn: bool,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn apply_hunks(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+            _old_path: Option<&GitPath>,
+            _source_staged: bool,
+            _hunk_indices: &[usize],
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn apply_lines(
+            &self,
+            _root: &RepositoryRoot,
+            _path: &GitPath,
+            _old_path: Option<&GitPath>,
+            _source_staged: bool,
+            _line_selections: &[DiffLineSelection],
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn discard_worktree(
+            &self,
+            _root: &RepositoryRoot,
+            _paths: &[GitPath],
+            _untracked: bool,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn create_branch(&self, _root: &RepositoryRoot, _name: &str) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn switch_branch(&self, _root: &RepositoryRoot, _name: &str) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn delete_branch(&self, _root: &RepositoryRoot, _name: &str) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn operation_state(
+            &self,
+            _root: &RepositoryRoot,
+        ) -> Result<Option<RepositoryOperation>, GitError> {
+            Ok(None)
+        }
+
+        async fn merge_branch(&self, _root: &RepositoryRoot, _name: &str) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn rebase_branch(
+            &self,
+            _root: &RepositoryRoot,
+            _name: &str,
+            _empty_mode: RebaseEmptyMode,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn rebase_pause_state(
+            &self,
+            _root: &RepositoryRoot,
+        ) -> Result<Option<RebasePause>, GitError> {
+            Ok(None)
+        }
+
+        async fn keep_empty_rebase_commit(&self, _root: &RepositoryRoot) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn amend_reword_commit(
+            &self,
+            _root: &RepositoryRoot,
+            _message: &str,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn cherry_pick_commits(
+            &self,
+            _root: &RepositoryRoot,
+            _oids: &[String],
+            _allow_empty: bool,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn revert_commit(&self, _root: &RepositoryRoot, _oid: &str) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn continue_operation(
+            &self,
+            _root: &RepositoryRoot,
+            _operation: RepositoryOperation,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn abort_operation(
+            &self,
+            _root: &RepositoryRoot,
+            _operation: RepositoryOperation,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn skip_operation(
+            &self,
+            _root: &RepositoryRoot,
+            _operation: RepositoryOperation,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn quit_operation(
+            &self,
+            _root: &RepositoryRoot,
+            _operation: RepositoryOperation,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn commit(
+            &self,
+            _root: &RepositoryRoot,
+            _message: &str,
+            _amend: bool,
+        ) -> Result<CommitOutcome, GitError> {
+            Ok(CommitOutcome {
+                oid: "1111111111111111111111111111111111111111".into(),
+            })
+        }
+    }
+
+    fn fake_service(root_path: PathBuf) -> RepositoryService {
+        service_with(root_path, vec![], vec![], FileDiff::default())
+    }
+
+    fn service_with(
+        root_path: PathBuf,
+        branches: Vec<BranchRef>,
+        history: Vec<CommitSummary>,
+        diff: FileDiff,
+    ) -> RepositoryService {
+        let root = RepositoryRoot::new(root_path);
+        let engine = FakeGitEngine {
+            root,
+            status: WorkingDirectoryStatus {
+                branch: BranchState {
+                    head: Some("main".into()),
+                    ..BranchState::default()
+                },
+                files: vec![],
+            },
+            branches,
+            history,
+            diff,
+        };
+
+        RepositoryService::new(Arc::new(engine))
+    }
+
+    #[tokio::test]
+    async fn opening_a_repository_returns_a_view_and_reuses_its_id() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+
+        let first = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+        let fetched = service
+            .get_repository_view(&first.repository_id)
+            .await
+            .expect("fetch view");
+        let second = service
+            .open_repository(directory.path())
+            .await
+            .expect("reopen repository");
+
+        assert_eq!(first.repository_id, fetched.repository_id);
+        assert_eq!(first.repository_id, second.repository_id);
+        assert_eq!(fetched.branch.head.as_deref(), Some("main"));
+        assert_eq!(first.revision, 1);
+        assert_eq!(fetched.revision, 2);
+        assert_eq!(second.revision, 3);
+    }
+
+    #[tokio::test]
+    async fn unknown_repository_id_is_classified() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+
+        let error = service
+            .get_repository_view("not-open")
+            .await
+            .expect_err("unknown repository must fail");
+
+        assert_eq!(error.code(), "repository_not_found");
+    }
+
+    #[tokio::test]
+    async fn missing_path_is_an_invalid_path_error() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+        let missing = directory.path().join("does-not-exist");
+
+        let error = service
+            .open_repository(&missing)
+            .await
+            .expect_err("missing path must fail");
+
+        assert_eq!(error.code(), "invalid_path");
+    }
+
+    #[tokio::test]
+    async fn lists_branches_maps_history_and_reads_a_diff() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let branch = BranchRef {
+            name: "main".into(),
+            full_name: "refs/heads/main".into(),
+            target_oid: "abc".into(),
+            upstream: Some("origin/main".into()),
+            is_head: true,
+            kind: BranchKind::Local,
+        };
+        let commit = CommitSummary {
+            oid: "abc".into(),
+            parent_oids: vec!["def".into()],
+            author_name: "Test User".into(),
+            author_email: "test@example.invalid".into(),
+            authored_at: "2026-12-28T20:00:00+08:00".into(),
+            subject: "Initial commit".into(),
+            body: "".into(),
+        };
+        let diff = FileDiff {
+            is_binary: false,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 2,
+                section_heading: None,
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Addition,
+                    content: "two".into(),
+                    old_line: None,
+                    new_line: Some(2),
+                }],
+            }],
+        };
+        let service = service_with(
+            directory.path().to_path_buf(),
+            vec![branch],
+            vec![commit],
+            diff,
+        );
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let branches = service
+            .list_branches(&opened.repository_id)
+            .await
+            .expect("list branches");
+        let history = service
+            .get_history(&opened.repository_id, Some("refs/heads/main"), Some(10))
+            .await
+            .expect("read history");
+        let file_diff = service
+            .get_file_diff(&opened.repository_id, "tracked.txt", None, false)
+            .await
+            .expect("read diff");
+
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].full_name, "refs/heads/main");
+        assert_eq!(history[0].parent_oids, vec!["def"]);
+        assert!(!file_diff.staged);
+        assert_eq!(file_diff.added_lines, 1);
+        assert_eq!(file_diff.hunks[0].lines[0].new_line, Some(2));
+    }
+
+    #[tokio::test]
+    async fn rejects_option_like_revisions_and_escaping_paths() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let history_error = service
+            .get_history(&opened.repository_id, Some("--all"), None)
+            .await
+            .expect_err("option-like revision must be rejected");
+        let diff_error = service
+            .get_file_diff(&opened.repository_id, "../outside.txt", None, false)
+            .await
+            .expect_err("parent-relative path must be rejected");
+
+        assert_eq!(history_error.code(), "invalid_input");
+        assert_eq!(diff_error.code(), "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn stale_revision_is_rejected_before_a_write() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+        let refreshed = service
+            .get_repository_view(&opened.repository_id)
+            .await
+            .expect("refresh view");
+
+        let error = service
+            .commit_changes(&opened.repository_id, opened.revision, "test", false)
+            .await
+            .expect_err("old revision must be rejected");
+        let stage_error = service
+            .stage_file(&opened.repository_id, opened.revision, "tracked.txt")
+            .await
+            .expect_err("stage must use the current revision");
+
+        assert_eq!(refreshed.revision, opened.revision + 1);
+        assert_eq!(error.code(), "stale_state");
+        assert_eq!(stage_error.code(), "stale_state");
+    }
+
+    #[tokio::test]
+    async fn validates_write_inputs_before_spawning_any_write() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let service = fake_service(directory.path().to_path_buf());
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let message_error = service
+            .commit_changes(&opened.repository_id, opened.revision, "   ", false)
+            .await
+            .expect_err("empty message must be rejected");
+        let stage_error = service
+            .stage_file(&opened.repository_id, opened.revision, "not-in-status.txt")
+            .await
+            .expect_err("unknown change must be rejected");
+        let discard_error = service
+            .discard_unstaged_file(&opened.repository_id, opened.revision, "not-in-status.txt")
+            .await
+            .expect_err("unknown change must not be discarded");
+
+        assert_eq!(message_error.code(), "invalid_input");
+        assert_eq!(stage_error.code(), "invalid_input");
+        assert_eq!(discard_error.code(), "invalid_input");
+    }
+}

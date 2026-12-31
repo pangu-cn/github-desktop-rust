@@ -1,0 +1,718 @@
+//! Serialization contracts and screen-facing view models shared by the
+//! application boundary.
+//!
+//! Domain values stay free of wire formats. These types are the screen-facing
+//! view models plus a small, stable command error shape.
+
+use ghd_domain::{
+    AheadBehind, BranchKind, BranchRef, BranchState, CombinedConflictDiff, CommitOutcome,
+    CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent, DiffHunk, DiffLine,
+    DiffLineKind, FileChange, FileChangeKind, FileDiff, GitPath, RebasePause, RebasePauseKind,
+    RepositoryId, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryView {
+    pub repository_id: String,
+    pub revision: u32,
+    pub root_path: String,
+    pub branch: BranchView,
+    pub files: Vec<FileChangeView>,
+    pub operation: Option<RepositoryOperationView>,
+    /// Present only while a rebase is paused; `None` for every other operation.
+    pub rebase_pause: Option<RebasePauseView>,
+}
+
+impl RepositoryView {
+    pub fn from_snapshot(
+        repository_id: &RepositoryId,
+        revision: u32,
+        root: &RepositoryRoot,
+        status: &WorkingDirectoryStatus,
+    ) -> Self {
+        Self {
+            repository_id: repository_id.to_string(),
+            revision,
+            root_path: root.as_path().to_string_lossy().into_owned(),
+            branch: BranchView::from_state(&status.branch),
+            files: status
+                .files
+                .iter()
+                .map(FileChangeView::from_change)
+                .collect(),
+            operation: None,
+            rebase_pause: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RebasePauseKindView {
+    Conflict,
+    Edit,
+    Reword,
+    Break,
+    EmptyCommit,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasePauseView {
+    pub kind: RebasePauseKindView,
+    pub commit_oid: Option<String>,
+    pub subject: Option<String>,
+    pub message: Option<String>,
+}
+
+impl From<RebasePause> for RebasePauseView {
+    fn from(pause: RebasePause) -> Self {
+        Self {
+            kind: match pause.kind {
+                RebasePauseKind::Conflict => RebasePauseKindView::Conflict,
+                RebasePauseKind::Edit => RebasePauseKindView::Edit,
+                RebasePauseKind::Reword => RebasePauseKindView::Reword,
+                RebasePauseKind::Break => RebasePauseKindView::Break,
+                RebasePauseKind::EmptyCommit => RebasePauseKindView::EmptyCommit,
+                RebasePauseKind::Other => RebasePauseKindView::Other,
+            },
+            commit_oid: pause.commit_oid,
+            subject: pause.subject,
+            message: pause.message,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepositoryOperationView {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+}
+
+impl RepositoryOperationView {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+}
+
+impl From<RepositoryOperation> for RepositoryOperationView {
+    fn from(operation: RepositoryOperation) -> Self {
+        match operation {
+            RepositoryOperation::Merge => Self::Merge,
+            RepositoryOperation::Rebase => Self::Rebase,
+            RepositoryOperation::CherryPick => Self::CherryPick,
+            RepositoryOperation::Revert => Self::Revert,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchView {
+    pub oid: Option<String>,
+    pub head: Option<String>,
+    pub upstream: Option<String>,
+    pub detached: bool,
+    pub unborn: bool,
+    pub ahead_behind: Option<AheadBehindView>,
+}
+
+impl BranchView {
+    fn from_state(state: &BranchState) -> Self {
+        Self {
+            oid: state.oid.clone(),
+            head: state.head.clone(),
+            upstream: state.upstream.clone(),
+            detached: state.detached,
+            unborn: state.unborn,
+            ahead_behind: state.ahead_behind.map(AheadBehindView::from_value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AheadBehindView {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl AheadBehindView {
+    fn from_value(value: AheadBehind) -> Self {
+        Self {
+            ahead: value.ahead,
+            behind: value.behind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeView {
+    pub path: String,
+    pub original_path: Option<String>,
+    pub kind: FileChangeKindView,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub conflicted: bool,
+}
+
+impl FileChangeView {
+    fn from_change(change: &FileChange) -> Self {
+        Self {
+            path: change.path.to_string_lossy().into_owned(),
+            original_path: change
+                .original_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            kind: FileChangeKindView::from_kind(change.kind),
+            staged: change.staged,
+            unstaged: change.unstaged,
+            conflicted: change.conflicted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileChangeKindView {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    Copied,
+    TypeChanged,
+    Untracked,
+    Conflicted,
+    Unknown,
+}
+
+impl FileChangeKindView {
+    fn from_kind(kind: FileChangeKind) -> Self {
+        match kind {
+            FileChangeKind::Added => Self::Added,
+            FileChangeKind::Modified => Self::Modified,
+            FileChangeKind::Deleted => Self::Deleted,
+            FileChangeKind::Renamed => Self::Renamed,
+            FileChangeKind::Copied => Self::Copied,
+            FileChangeKind::TypeChanged => Self::TypeChanged,
+            FileChangeKind::Untracked => Self::Untracked,
+            FileChangeKind::Conflicted => Self::Conflicted,
+            FileChangeKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchRefView {
+    pub name: String,
+    pub full_name: String,
+    pub target_oid: String,
+    pub upstream: Option<String>,
+    pub is_head: bool,
+    pub kind: BranchKindView,
+}
+
+impl BranchRefView {
+    pub fn from_ref(branch: &BranchRef) -> Self {
+        Self {
+            name: branch.name.clone(),
+            full_name: branch.full_name.clone(),
+            target_oid: branch.target_oid.clone(),
+            upstream: branch.upstream.clone(),
+            is_head: branch.is_head,
+            kind: match branch.kind {
+                BranchKind::Local => BranchKindView::Local,
+                BranchKind::Remote => BranchKindView::Remote,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BranchKindView {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSummaryView {
+    pub oid: String,
+    pub parent_oids: Vec<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+    pub subject: String,
+    pub body: String,
+}
+
+impl CommitSummaryView {
+    pub fn from_commit(commit: &CommitSummary) -> Self {
+        Self {
+            oid: commit.oid.clone(),
+            parent_oids: commit.parent_oids.clone(),
+            author_name: commit.author_name.clone(),
+            author_email: commit.author_email.clone(),
+            authored_at: commit.authored_at.clone(),
+            subject: commit.subject.clone(),
+            body: commit.body.clone(),
+        }
+    }
+}
+
+/// Result of committing the staged index. The embedded repository view is a
+/// fresh snapshot with a new revision for subsequent commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitResultView {
+    pub commit_oid: String,
+    pub repository: RepositoryView,
+}
+
+impl CommitResultView {
+    pub fn new(outcome: &CommitOutcome, repository: RepositoryView) -> Self {
+        Self {
+            commit_oid: outcome.oid.clone(),
+            repository,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffView {
+    pub path: String,
+    pub staged: bool,
+    pub is_binary: bool,
+    pub hunks: Vec<DiffHunkView>,
+    pub added_lines: u32,
+    pub removed_lines: u32,
+}
+
+impl FileDiffView {
+    pub fn from_diff(path: &GitPath, staged: bool, diff: &FileDiff) -> Self {
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            staged,
+            is_binary: diff.is_binary,
+            hunks: diff.hunks.iter().map(DiffHunkView::from_hunk).collect(),
+            added_lines: diff.added_line_count(),
+            removed_lines: diff.removed_line_count(),
+        }
+    }
+
+    /// A deterministic fingerprint of the displayed diff content.
+    ///
+    /// Partial-stage requests carry this token. The application re-reads the
+    /// diff before applying a hunk and rejects a mismatch instead of selecting
+    /// a different hunk after the working tree or index changed.
+    pub fn diff_fingerprint(&self) -> String {
+        fn update(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        fn update_u64(hash: &mut u64, value: u64) {
+            update(hash, &value.to_le_bytes());
+        }
+
+        let mut hash = 0xcbf29ce484222325u64;
+        update(&mut hash, self.path.as_bytes());
+        update(
+            &mut hash,
+            &[u8::from(self.staged), u8::from(self.is_binary)],
+        );
+        update_u64(&mut hash, self.hunks.len() as u64);
+        update_u64(&mut hash, u64::from(self.added_lines));
+        update_u64(&mut hash, u64::from(self.removed_lines));
+        for hunk in &self.hunks {
+            for value in [
+                hunk.old_start,
+                hunk.old_count,
+                hunk.new_start,
+                hunk.new_count,
+            ] {
+                update(&mut hash, &value.to_le_bytes());
+            }
+            match &hunk.section_heading {
+                Some(heading) => {
+                    update(&mut hash, &[1]);
+                    update(&mut hash, heading.as_bytes());
+                }
+                None => update(&mut hash, &[0]),
+            }
+            update_u64(&mut hash, hunk.lines.len() as u64);
+            for line in &hunk.lines {
+                update(
+                    &mut hash,
+                    &[match line.kind {
+                        DiffLineKindView::Context => 0,
+                        DiffLineKindView::Addition => 1,
+                        DiffLineKindView::Deletion => 2,
+                        DiffLineKindView::Note => 3,
+                    }],
+                );
+                for value in [line.old_line, line.new_line] {
+                    match value {
+                        Some(value) => {
+                            update(&mut hash, &[1]);
+                            update(&mut hash, &value.to_le_bytes());
+                        }
+                        None => update(&mut hash, &[0]),
+                    }
+                }
+                update_u64(&mut hash, line.content.len() as u64);
+                update(&mut hash, line.content.as_bytes());
+            }
+        }
+        format!("{hash:016x}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictDetailsView {
+    pub path: String,
+    pub stages: Vec<ConflictStageView>,
+    pub worktree_present: bool,
+    pub worktree_text: Option<String>,
+    pub worktree_is_binary: bool,
+    pub worktree_has_conflict_markers: bool,
+    pub combined_diff: CombinedDiffView,
+}
+
+impl ConflictDetailsView {
+    pub fn from_details(path: &GitPath, details: &ConflictDetails) -> Self {
+        let mut stages: Vec<ConflictStageView> = details
+            .stages
+            .iter()
+            .map(ConflictStageView::from_stage)
+            .collect();
+        stages.sort_by_key(|stage| stage.stage.number());
+        let worktree_is_binary = details
+            .worktree_content
+            .as_ref()
+            .is_some_and(|content| content.contains(&0));
+        let worktree_text = if worktree_is_binary {
+            None
+        } else {
+            details
+                .worktree_content
+                .as_deref()
+                .and_then(|content| std::str::from_utf8(content).ok())
+                .map(str::to_owned)
+        };
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            stages,
+            worktree_present: details.worktree_present,
+            worktree_text,
+            worktree_is_binary,
+            worktree_has_conflict_markers: details.worktree_has_conflict_markers,
+            combined_diff: CombinedDiffView::from_diff(&details.combined_diff),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedDiffView {
+    pub hunks: Vec<CombinedDiffHunkView>,
+    pub is_binary: bool,
+    pub unmerged_path: bool,
+}
+
+impl CombinedDiffView {
+    fn from_diff(diff: &CombinedConflictDiff) -> Self {
+        Self {
+            hunks: diff
+                .hunks
+                .iter()
+                .map(|hunk| CombinedDiffHunkView {
+                    header: hunk.header.clone(),
+                    lines: hunk
+                        .lines
+                        .iter()
+                        .map(|line| CombinedDiffLineView {
+                            prefix: line.prefix.clone(),
+                            content: line.content.clone(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            is_binary: diff.is_binary,
+            unmerged_path: diff.unmerged_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedDiffHunkView {
+    pub header: String,
+    pub lines: Vec<CombinedDiffLineView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CombinedDiffLineView {
+    pub prefix: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictStageView {
+    pub stage: ConflictStageViewKind,
+    pub text: Option<String>,
+    pub is_binary: bool,
+}
+
+impl ConflictStageView {
+    fn from_stage(stage: &ConflictStageContent) -> Self {
+        let is_binary = stage.content.contains(&0);
+        let text = if is_binary {
+            None
+        } else {
+            std::str::from_utf8(&stage.content).ok().map(str::to_owned)
+        };
+        Self {
+            stage: match stage.stage {
+                ConflictStage::Base => ConflictStageViewKind::Base,
+                ConflictStage::Ours => ConflictStageViewKind::Ours,
+                ConflictStage::Theirs => ConflictStageViewKind::Theirs,
+            },
+            text,
+            is_binary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConflictStageViewKind {
+    Base,
+    Ours,
+    Theirs,
+}
+
+impl ConflictStageViewKind {
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Base => 1,
+            Self::Ours => 2,
+            Self::Theirs => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Ours => "ours",
+            Self::Theirs => "theirs",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffHunkView {
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub section_heading: Option<String>,
+    pub lines: Vec<DiffLineView>,
+}
+
+impl DiffHunkView {
+    pub fn from_hunk(hunk: &DiffHunk) -> Self {
+        Self {
+            old_start: hunk.old_start,
+            old_count: hunk.old_count,
+            new_start: hunk.new_start,
+            new_count: hunk.new_count,
+            section_heading: hunk.section_heading.clone(),
+            lines: hunk.lines.iter().map(DiffLineView::from_line).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLineView {
+    pub kind: DiffLineKindView,
+    pub content: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+}
+
+impl DiffLineView {
+    pub fn from_line(line: &DiffLine) -> Self {
+        Self {
+            kind: match line.kind {
+                DiffLineKind::Context => DiffLineKindView::Context,
+                DiffLineKind::Addition => DiffLineKindView::Addition,
+                DiffLineKind::Deletion => DiffLineKindView::Deletion,
+                DiffLineKind::Note => DiffLineKindView::Note,
+            },
+            content: line.content.clone(),
+            old_line: line.old_line,
+            new_line: line.new_line,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiffLineKindView {
+    Context,
+    Addition,
+    Deletion,
+    Note,
+}
+
+/// A failed command in a form the shell/UI can display without understanding
+/// Rust error internals. Classification and recovery semantics belong in Rust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+    pub recovery: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghd_domain::GitPath;
+
+    #[test]
+    fn repository_view_uses_camel_case_on_the_wire() {
+        let status = WorkingDirectoryStatus {
+            branch: BranchState {
+                oid: Some("abc".into()),
+                head: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                ahead_behind: Some(AheadBehind {
+                    ahead: 2,
+                    behind: 1,
+                }),
+                ..BranchState::default()
+            },
+            files: vec![FileChange {
+                path: GitPath::from_bytes(b"src/main.rs".to_vec()),
+                original_path: Some(GitPath::from_bytes(b"src/old.rs".to_vec())),
+                kind: FileChangeKind::Renamed,
+                staged: true,
+                unstaged: false,
+                conflicted: false,
+            }],
+        };
+        let repository_id = RepositoryId::new("repo-1");
+        let root = RepositoryRoot::new(r"C:\work\repo");
+
+        let view = RepositoryView::from_snapshot(&repository_id, 7, &root, &status);
+        let json = serde_json::to_value(&view).expect("view must serialize");
+
+        assert_eq!(json["repositoryId"], "repo-1");
+        assert_eq!(json["revision"], 7);
+        assert_eq!(json["rootPath"], r"C:\work\repo");
+        assert_eq!(json["branch"]["aheadBehind"]["ahead"], 2);
+        assert_eq!(json["files"][0]["originalPath"], "src/old.rs");
+        assert_eq!(json["files"][0]["kind"], "renamed");
+        assert_eq!(json["files"][0]["staged"], true);
+    }
+
+    #[test]
+    fn command_error_has_no_required_recovery() {
+        let error = CommandError {
+            code: "repository_not_found".into(),
+            message: "Repository is not open".into(),
+            recovery: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&error).expect("error must serialize")["code"],
+            "repository_not_found"
+        );
+    }
+
+    #[test]
+    fn history_and_diff_models_use_camel_case_on_the_wire() {
+        let branch = BranchRef {
+            name: "main".into(),
+            full_name: "refs/heads/main".into(),
+            target_oid: "abc".into(),
+            upstream: Some("origin/main".into()),
+            is_head: true,
+            kind: BranchKind::Local,
+        };
+        let commit = CommitSummary {
+            oid: "abc".into(),
+            parent_oids: vec!["def".into()],
+            author_name: "Test User".into(),
+            author_email: "test@example.invalid".into(),
+            authored_at: "2026-12-28T20:00:00+08:00".into(),
+            subject: "Initial commit".into(),
+            body: "".into(),
+        };
+        let diff = FileDiff {
+            is_binary: false,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_count: 1,
+                new_start: 1,
+                new_count: 2,
+                section_heading: Some("fn main()".into()),
+                lines: vec![
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn main() {".into(),
+                        old_line: Some(1),
+                        new_line: Some(1),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Addition,
+                        content: "    println!(\"hi\");".into(),
+                        old_line: None,
+                        new_line: Some(2),
+                    },
+                ],
+            }],
+        };
+
+        let branch_json =
+            serde_json::to_value(BranchRefView::from_ref(&branch)).expect("branch must serialize");
+        let history_json = serde_json::to_value(CommitSummaryView::from_commit(&commit))
+            .expect("commit must serialize");
+        let diff_json = serde_json::to_value(FileDiffView::from_diff(
+            &GitPath::from_bytes(b"src/main.rs".to_vec()),
+            false,
+            &diff,
+        ))
+        .expect("diff must serialize");
+
+        assert_eq!(branch_json["fullName"], "refs/heads/main");
+        assert_eq!(branch_json["isHead"], true);
+        assert_eq!(history_json["parentOids"][0], "def");
+        assert_eq!(diff_json["addedLines"], 1);
+        assert_eq!(diff_json["hunks"][0]["oldCount"], 1);
+        assert_eq!(diff_json["hunks"][0]["lines"][1]["newLine"], 2);
+    }
+}

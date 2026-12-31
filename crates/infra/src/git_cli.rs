@@ -1,0 +1,1159 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use async_trait::async_trait;
+use ghd_application::{GitEngine, GitError};
+use ghd_domain::{
+    BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent,
+    DiffLineSelection, FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind,
+    RepositoryKey, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
+    contains_conflict_markers,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::{
+    branch_parser::parse_branches,
+    diff_parser::{
+        extract_hunks_patch, extract_lines_patch, parse_combined_diff, parse_unified_diff,
+    },
+    history_parser::parse_history,
+    status_parser::parse_porcelain_v2,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_STDERR_CHARS: usize = 8_000;
+
+/// Git's command-line executable, the compatibility engine for the first slice.
+#[derive(Debug, Clone)]
+pub struct GitCliEngine {
+    program: PathBuf,
+}
+
+impl Default for GitCliEngine {
+    fn default() -> Self {
+        Self::new("git")
+    }
+}
+
+impl GitCliEngine {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+        }
+    }
+
+    fn command(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        command.arg("-C").arg(cwd);
+
+        // Repository-local behavior must come from the repository, not from
+        // whatever Git overrides happened to be inherited by the desktop app.
+        for (key, _) in std::env::vars_os() {
+            if is_git_override(&key) {
+                command.env_remove(key);
+            }
+        }
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            // Do not flash a console window when the GUI reads repository state.
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        command
+    }
+
+    fn diff_command(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        old_path: Option<&GitPath>,
+        staged: bool,
+    ) -> Command {
+        let mut command = self.command(root.as_path());
+        command.args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--patch",
+            "--unified=3",
+        ]);
+        if staged {
+            command.arg("--cached");
+        }
+        command.arg("--").arg(path.to_string_lossy().as_ref());
+        if let Some(old_path) = old_path.filter(|old_path| *old_path != path) {
+            command.arg(old_path.to_string_lossy().as_ref());
+        }
+        command
+    }
+
+    async fn absolute_git_dir(&self, root: &RepositoryRoot) -> Result<PathBuf, GitError> {
+        let operation = "git rev-parse --git-dir";
+        let mut command = self.command(root.as_path());
+        command.args(["rev-parse", "--path-format=absolute", "--git-dir"]);
+        let stdout = read_stdout(command, operation).await?;
+        let path = trim_line_endings(&stdout);
+        if path.is_empty() {
+            return Err(GitError::Parse {
+                operation,
+                message: "Git returned an empty git directory".into(),
+            });
+        }
+        let path = String::from_utf8(path.to_vec()).map_err(|_| GitError::Parse {
+            operation,
+            message: "Git returned a git directory that is not UTF-8".into(),
+        })?;
+        Ok(PathBuf::from(path))
+    }
+
+    async fn commit_with_message(
+        &self,
+        root: &RepositoryRoot,
+        operation: &'static str,
+        args: &[&str],
+        message: &str,
+    ) -> Result<(), GitError> {
+        let mut command = self.command(root.as_path());
+        command.args(args);
+        let mut input = Vec::with_capacity(message.len() + 1);
+        input.extend_from_slice(message.as_bytes());
+        input.push(b'\n');
+        self.run_with_stdin(command, operation, &input).await
+    }
+
+    async fn run_with_stdin(
+        &self,
+        mut command: Command,
+        operation: &'static str,
+        input: &[u8],
+    ) -> Result<(), GitError> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = command
+            .spawn()
+            .map_err(|source| GitError::Spawn { operation, source })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| GitError::Io {
+            operation,
+            source: std::io::Error::other("Git stdin was not available"),
+        })?;
+        if let Err(source) = stdin.write_all(input).await {
+            return Err(GitError::Io { operation, source });
+        }
+        drop(stdin);
+
+        let output = child
+            .wait_with_output()
+            .await
+            .map_err(|source| GitError::Io { operation, source })?;
+        if !output.status.success() {
+            return Err(GitError::CommandFailed {
+                operation,
+                exit_code: output.status.code(),
+                stderr: summarize_stderr(&output.stderr),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl GitEngine for GitCliEngine {
+    async fn discover(&self, path: &Path) -> Result<RepositoryRoot, GitError> {
+        let operation = "repository discovery";
+        let output = self
+            .command(path)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .await
+            .map_err(|source| GitError::Spawn { operation, source })?;
+
+        if !output.status.success() {
+            return Err(GitError::NotARepository {
+                path: path.to_path_buf(),
+                detail: summarize_stderr(&output.stderr),
+            });
+        }
+
+        let root = trim_line_endings(&output.stdout);
+        if root.is_empty() {
+            return Err(GitError::Parse {
+                operation,
+                message: "Git returned an empty repository root".into(),
+            });
+        }
+        let root = String::from_utf8(root.to_vec()).map_err(|_| GitError::Parse {
+            operation,
+            message: "Git returned a repository root that is not UTF-8".into(),
+        })?;
+
+        Ok(RepositoryRoot::new(root))
+    }
+
+    async fn status(&self, root: &RepositoryRoot) -> Result<WorkingDirectoryStatus, GitError> {
+        let operation = "git status";
+        let mut command = self.command(root.as_path());
+        command.args([
+            "--no-optional-locks",
+            "status",
+            "--branch",
+            "--porcelain=2",
+            "-z",
+            "--untracked-files=all",
+        ]);
+        let stdout = read_stdout(command, operation).await?;
+
+        parse_porcelain_v2(&stdout).map_err(|error| GitError::Parse {
+            operation,
+            message: error.to_string(),
+        })
+    }
+
+    async fn branches(&self, root: &RepositoryRoot) -> Result<Vec<BranchRef>, GitError> {
+        let operation = "git for-each-ref";
+        let mut command = self.command(root.as_path());
+        command.args([
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(upstream:short)%00%(HEAD)%00%(symref)",
+            "--sort=refname",
+            "refs/heads",
+            "refs/remotes",
+        ]);
+        let stdout = read_stdout(command, operation).await?;
+
+        parse_branches(&stdout).map_err(|error| GitError::Parse {
+            operation,
+            message: error.to_string(),
+        })
+    }
+
+    async fn history(
+        &self,
+        root: &RepositoryRoot,
+        revision: &str,
+        limit: u32,
+    ) -> Result<Vec<CommitSummary>, GitError> {
+        let operation = "git log";
+        let mut command = self.command(root.as_path());
+        command
+            .args([
+                "log",
+                "--no-color",
+                "--no-show-signature",
+                "--format=format:%H%x00%P%x00%an%x00%ae%x00%aI%x00%s%x00%b%x00",
+            ])
+            .arg(format!("--max-count={limit}"))
+            .arg(revision)
+            .arg("--");
+        let stdout = read_stdout(command, operation).await?;
+
+        parse_history(&stdout).map_err(|error| GitError::Parse {
+            operation,
+            message: error.to_string(),
+        })
+    }
+
+    async fn diff(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        old_path: Option<&GitPath>,
+        staged: bool,
+    ) -> Result<FileDiff, GitError> {
+        let operation = "git diff";
+        let command = self.diff_command(root, path, old_path, staged);
+        let stdout = read_stdout(command, operation).await?;
+        parse_unified_diff(&stdout).map_err(|error| GitError::Parse {
+            operation,
+            message: error.to_string(),
+        })
+    }
+
+    async fn apply_hunks(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        old_path: Option<&GitPath>,
+        source_staged: bool,
+        hunk_indices: &[usize],
+    ) -> Result<(), GitError> {
+        let diff_operation = "git diff";
+        let diff = self.diff_command(root, path, old_path, source_staged);
+        let stdout = read_stdout(diff, diff_operation).await?;
+        let patch = extract_hunks_patch(&stdout, hunk_indices)
+            .map_err(|error| GitError::Parse {
+                operation: diff_operation,
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| GitError::Parse {
+                operation: diff_operation,
+                message: "one or more requested hunk indices are not present in the current diff"
+                    .into(),
+            })?;
+
+        let operation = "git apply --cached";
+        let mut apply = self.command(root.as_path());
+        apply.args(["apply", "--cached"]);
+        if source_staged {
+            apply.arg("--reverse");
+        }
+        apply.arg("-");
+        self.run_with_stdin(apply, operation, &patch).await
+    }
+
+    async fn apply_lines(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        old_path: Option<&GitPath>,
+        source_staged: bool,
+        line_selections: &[DiffLineSelection],
+    ) -> Result<(), GitError> {
+        let diff_operation = "git diff";
+        let diff = self.diff_command(root, path, old_path, source_staged);
+        let stdout = read_stdout(diff, diff_operation).await?;
+        let patch = extract_lines_patch(&stdout, source_staged, line_selections)
+            .map_err(|error| GitError::Parse {
+                operation: diff_operation,
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| GitError::Parse {
+                operation: diff_operation,
+                message: "one or more requested diff lines are not present in the current diff"
+                    .into(),
+            })?;
+
+        let operation = "git apply --cached";
+        let mut apply = self.command(root.as_path());
+        apply.args(["apply", "--cached", "-"]);
+        self.run_with_stdin(apply, operation, &patch).await
+    }
+
+    async fn conflict_details(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+    ) -> Result<Option<ConflictDetails>, GitError> {
+        let operation = "git ls-files -u";
+        let mut command = self.command(root.as_path());
+        command
+            .args(["--literal-pathspecs", "ls-files", "-u", "-z", "--"])
+            .arg(path.to_string_lossy().as_ref());
+        let stdout = read_stdout(command, operation).await?;
+        let entries = parse_unmerged_stage_entries(&stdout)
+            .map_err(|message| GitError::Parse { operation, message })?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let mut stages = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut cat_file = self.command(root.as_path());
+            cat_file.args(["cat-file", "blob", &entry.oid]);
+            let content = read_stdout(cat_file, "git cat-file blob").await?;
+            stages.push(ConflictStageContent {
+                stage: entry.stage,
+                content,
+            });
+        }
+        stages.sort_by_key(|stage| stage.stage);
+
+        let worktree = match std::fs::read(root.as_path().join(path.to_string_lossy().as_ref())) {
+            Ok(content) => Some(content),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => None,
+            Err(source) => {
+                return Err(GitError::Io {
+                    operation: "read conflicted worktree file",
+                    source,
+                });
+            }
+        };
+        let worktree_has_conflict_markers =
+            worktree.as_deref().is_some_and(contains_conflict_markers);
+
+        let operation = "git diff --cc";
+        let mut command = self.command(root.as_path());
+        command
+            .args([
+                "--no-optional-locks",
+                "--literal-pathspecs",
+                "diff",
+                "--cc",
+                "--no-color",
+                "--no-ext-diff",
+                "--",
+            ])
+            .arg(path.to_string_lossy().as_ref());
+        let stdout = read_stdout(command, operation).await?;
+        let combined_diff = parse_combined_diff(&stdout);
+
+        Ok(Some(ConflictDetails {
+            stages,
+            worktree_present: worktree.is_some(),
+            worktree_content: worktree,
+            worktree_has_conflict_markers,
+            combined_diff,
+        }))
+    }
+
+    async fn take_conflict_side(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        stage: ConflictStage,
+    ) -> Result<(), GitError> {
+        let (flag, operation) = match stage {
+            ConflictStage::Ours => ("--ours", "git checkout --ours"),
+            ConflictStage::Theirs => ("--theirs", "git checkout --theirs"),
+            ConflictStage::Base => {
+                return Err(GitError::Parse {
+                    operation: "git checkout conflict side",
+                    message: "only the ours or theirs stage can be taken".into(),
+                });
+            }
+        };
+        let mut command = self.command(root.as_path());
+        command
+            .args(["--literal-pathspecs", "checkout", flag, "--"])
+            .arg(path.to_string_lossy().as_ref());
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn write_conflict_worktree_file(
+        &self,
+        root: &RepositoryRoot,
+        path: &GitPath,
+        content: &str,
+    ) -> Result<(), GitError> {
+        let operation = "write conflicted worktree file";
+        let relative = std::str::from_utf8(path.as_bytes()).map_err(|_| GitError::Parse {
+            operation,
+            message: "conflict editor paths must be UTF-8".into(),
+        })?;
+        if relative.is_empty() || relative.contains('\\') || relative.contains(':') {
+            return Err(GitError::Parse {
+                operation,
+                message: "conflict editor paths must be relative slash-separated paths".into(),
+            });
+        }
+        let mut target = root.as_path().to_path_buf();
+        for component in relative.split('/') {
+            if component.is_empty() || matches!(component, "." | "..") {
+                return Err(GitError::Parse {
+                    operation,
+                    message: "conflict editor paths cannot contain empty, '.' or '..' components"
+                        .into(),
+                });
+            }
+            target.push(component);
+        }
+
+        // Writes go through the filesystem rather than Git, so resolve the
+        // parent and reject symlinked/non-regular targets. A path reported by
+        // Git must stay inside this repository's canonical working tree.
+        let canonical_root = std::fs::canonicalize(root.as_path())
+            .map_err(|source| GitError::Io { operation, source })?;
+        let parent = target.parent().ok_or_else(|| GitError::Parse {
+            operation,
+            message: "conflict editor path has no parent directory".into(),
+        })?;
+        let canonical_parent =
+            std::fs::canonicalize(parent).map_err(|source| GitError::Io { operation, source })?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(GitError::Parse {
+                operation,
+                message: "conflict editor path escapes the repository working tree".into(),
+            });
+        }
+        let file_name = target.file_name().ok_or_else(|| GitError::Parse {
+            operation,
+            message: "conflict editor path has no file name".into(),
+        })?;
+        let target = canonical_parent.join(file_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                    return Err(GitError::Parse {
+                        operation,
+                        message: "conflict editor only writes regular, non-symlink files".into(),
+                    });
+                }
+            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(GitError::Io { operation, source });
+            }
+        }
+        std::fs::write(target, content.as_bytes())
+            .map_err(|source| GitError::Io { operation, source })
+    }
+
+    async fn repository_key(&self, root: &RepositoryRoot) -> Result<RepositoryKey, GitError> {
+        let operation = "git rev-parse --git-common-dir";
+        let mut command = self.command(root.as_path());
+        command.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let stdout = read_stdout(command, operation).await?;
+        let path = trim_line_endings(&stdout);
+        if path.is_empty() {
+            return Err(GitError::Parse {
+                operation,
+                message: "Git returned an empty common directory".into(),
+            });
+        }
+        let path = String::from_utf8(path.to_vec()).map_err(|_| GitError::Parse {
+            operation,
+            message: "Git returned a common directory that is not UTF-8".into(),
+        })?;
+        Ok(RepositoryKey::new(path))
+    }
+
+    async fn operation_state(
+        &self,
+        root: &RepositoryRoot,
+    ) -> Result<Option<RepositoryOperation>, GitError> {
+        let git_dir = self.absolute_git_dir(root).await?;
+        let state =
+            if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+                Some(RepositoryOperation::Rebase)
+            } else if git_dir.join("MERGE_HEAD").exists() {
+                Some(RepositoryOperation::Merge)
+            } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+                Some(RepositoryOperation::CherryPick)
+            } else if git_dir.join("REVERT_HEAD").exists() {
+                Some(RepositoryOperation::Revert)
+            } else {
+                None
+            };
+        Ok(state)
+    }
+
+    async fn rebase_pause_state(
+        &self,
+        root: &RepositoryRoot,
+    ) -> Result<Option<RebasePause>, GitError> {
+        let git_dir = self.absolute_git_dir(root).await?;
+        let merge_dir = git_dir.join("rebase-merge");
+        if !merge_dir.is_dir() {
+            return Ok(git_dir
+                .join("rebase-apply")
+                .is_dir()
+                .then_some(RebasePause {
+                    kind: RebasePauseKind::Other,
+                    commit_oid: None,
+                    subject: None,
+                    message: None,
+                }));
+        }
+
+        let message = read_rebase_metadata(&merge_dir, "message");
+        let subject = message
+            .as_deref()
+            .and_then(|message| message.lines().next().map(str::trim).map(str::to_owned))
+            .filter(|subject| !subject.is_empty());
+        let commit_oid = read_rebase_metadata(&merge_dir, "stopped-sha");
+        let done = read_rebase_metadata(&merge_dir, "done").unwrap_or_default();
+        let last_command = done
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| line.split_whitespace().next())
+            .unwrap_or("");
+
+        let kind = if merge_dir.join("amend").is_file() {
+            RebasePauseKind::Edit
+        } else if last_command == "break" {
+            RebasePauseKind::Break
+        } else if last_command == "reword" {
+            RebasePauseKind::Reword
+        } else if commit_oid.is_some() && last_command == "pick" {
+            // At a clean empty-commit stop the current pick has not produced a
+            // commit. If the index equals HEAD (exit 0 from --quiet), there are
+            // no staged changes to commit, so Continue would drop this pick.
+            let mut diff = self.command(root.as_path());
+            diff.args(["diff", "--cached", "--quiet"]);
+            let output = diff.output().await.map_err(|source| GitError::Spawn {
+                operation: "git diff --cached --quiet",
+                source,
+            })?;
+            if output.status.success() {
+                RebasePauseKind::EmptyCommit
+            } else {
+                RebasePauseKind::Other
+            }
+        } else {
+            RebasePauseKind::Other
+        };
+
+        Ok(Some(RebasePause {
+            kind,
+            commit_oid,
+            subject,
+            message,
+        }))
+    }
+
+    async fn keep_empty_rebase_commit(&self, root: &RepositoryRoot) -> Result<(), GitError> {
+        let git_dir = self.absolute_git_dir(root).await?;
+        let stopped_sha = read_rebase_metadata(&git_dir.join("rebase-merge"), "stopped-sha")
+            .filter(|oid| oid.len() >= 40 && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| GitError::Parse {
+                operation: "git commit --allow-empty",
+                message: "the empty rebase stop has no valid stopped commit id".into(),
+            })?;
+        let mut commit = self.command(root.as_path());
+        commit.args([
+            "-c",
+            "core.editor=true",
+            "commit",
+            "--allow-empty",
+            "--no-edit",
+        ]);
+        commit.arg(format!("--reuse-message={stopped_sha}"));
+        read_stdout(commit, "git commit --allow-empty").await?;
+
+        let mut continue_rebase = self.command(root.as_path());
+        continue_rebase.args(["-c", "core.editor=true", "rebase", "--continue"]);
+        read_stdout(continue_rebase, "git rebase --continue")
+            .await
+            .map(|_| ())
+    }
+
+    async fn amend_reword_commit(
+        &self,
+        root: &RepositoryRoot,
+        message: &str,
+    ) -> Result<(), GitError> {
+        // `--only` with `--amend` rewrites just the commit object's message:
+        // staged content is neither absorbed into the tree nor cleared. Git
+        // preserves the original author for an amend.
+        self.commit_with_message(
+            root,
+            "git commit --amend",
+            &[
+                "-c",
+                "core.editor=true",
+                "commit",
+                "--amend",
+                "--only",
+                "--file",
+                "-",
+            ],
+            message,
+        )
+        .await
+    }
+
+    async fn stage(&self, root: &RepositoryRoot, paths: &[GitPath]) -> Result<(), GitError> {
+        let operation = "git add";
+        let mut command = self.command(root.as_path());
+        command.args(["--literal-pathspecs", "add", "-A", "--"]);
+        for path in paths {
+            command.arg(path.to_string_lossy().as_ref());
+        }
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn unstage(
+        &self,
+        root: &RepositoryRoot,
+        paths: &[GitPath],
+        unborn: bool,
+    ) -> Result<(), GitError> {
+        let operation = "git unstage";
+        let mut command = self.command(root.as_path());
+        if unborn {
+            command.args(["rm", "--cached", "--quiet", "--ignore-unmatch", "--"]);
+        } else {
+            command.args(["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"]);
+        }
+        for path in paths {
+            command.arg(path.to_string_lossy().as_ref());
+        }
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn discard_worktree(
+        &self,
+        root: &RepositoryRoot,
+        paths: &[GitPath],
+        untracked: bool,
+    ) -> Result<(), GitError> {
+        let operation = if untracked {
+            "git clean"
+        } else {
+            "git restore --worktree"
+        };
+        let mut command = self.command(root.as_path());
+        if untracked {
+            // Intentionally no `-x` and no directory option: ignored files stay
+            // untouched and only the named untracked paths from status are
+            // removed.
+            command.args(["--literal-pathspecs", "clean", "-f", "--"]);
+        } else {
+            command.args(["--literal-pathspecs", "restore", "--worktree", "--"]);
+        }
+        for path in paths {
+            command.arg(path.to_string_lossy().as_ref());
+        }
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn create_branch(&self, root: &RepositoryRoot, name: &str) -> Result<(), GitError> {
+        let operation = "git switch -c";
+        let mut command = self.command(root.as_path());
+        // `name` is validated by the application layer before it reaches the
+        // adapter. Git rejects branch names that begin with '-'.
+        command.args(["switch", "-c", name]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn switch_branch(&self, root: &RepositoryRoot, name: &str) -> Result<(), GitError> {
+        let operation = "git switch";
+        let mut command = self.command(root.as_path());
+        command.args(["switch", "--no-guess", name]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn delete_branch(&self, root: &RepositoryRoot, name: &str) -> Result<(), GitError> {
+        let operation = "git branch -d";
+        let mut command = self.command(root.as_path());
+        // `-d` is deliberately used instead of `-D`: an unmerged branch is a
+        // reportable error and is never force-deleted.
+        command.args(["branch", "-d", "--", name]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn merge_branch(&self, root: &RepositoryRoot, name: &str) -> Result<(), GitError> {
+        let operation = "git merge";
+        let mut command = self.command(root.as_path());
+        command.args(["merge", "--no-edit", "--no-stat", name]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn rebase_branch(
+        &self,
+        root: &RepositoryRoot,
+        name: &str,
+        empty_mode: RebaseEmptyMode,
+    ) -> Result<(), GitError> {
+        let operation = "git rebase";
+        let mut command = self.command(root.as_path());
+        // Never silently stash via the user's Git configuration: the
+        // working-tree guard and conflict recovery stay visible to the app.
+        // Reapplying clean cherry-picks makes Drop/Keep/Stop consistent for
+        // commits Git recognizes as already applied upstream; without it Git
+        // pre-drops those commits and never consults --empty for them.
+        let empty_mode = match empty_mode {
+            RebaseEmptyMode::Drop => "--empty=drop",
+            RebaseEmptyMode::Keep => "--empty=keep",
+            RebaseEmptyMode::Stop => "--empty=stop",
+        };
+        command.args([
+            "-c",
+            "core.editor=true",
+            "rebase",
+            "--no-autostash",
+            empty_mode,
+            "--reapply-cherry-picks",
+            name,
+        ]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn cherry_pick_commits(
+        &self,
+        root: &RepositoryRoot,
+        oids: &[String],
+        allow_empty: bool,
+    ) -> Result<(), GitError> {
+        let operation = "git cherry-pick";
+        if oids.is_empty() {
+            return Err(GitError::Parse {
+                operation,
+                message: "at least one validated commit id is required".into(),
+            });
+        }
+        let mut command = self.command(root.as_path());
+        command.args(["-c", "core.editor=true", "cherry-pick"]);
+        if allow_empty {
+            command.arg("--allow-empty");
+        }
+        for oid in oids {
+            command.arg(oid);
+        }
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn revert_commit(&self, root: &RepositoryRoot, oid: &str) -> Result<(), GitError> {
+        let operation = "git revert";
+        let mut command = self.command(root.as_path());
+        command.args(["-c", "core.editor=true", "revert", "--no-edit", oid]);
+        read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn continue_operation(
+        &self,
+        root: &RepositoryRoot,
+        operation: RepositoryOperation,
+    ) -> Result<(), GitError> {
+        let mut command = self.command(root.as_path());
+        let (label, args): (&str, &[&str]) = match operation {
+            // `git commit --no-edit` is equivalent to finishing the merge with
+            // the prepared MERGE_MSG, but never waits for an interactive editor.
+            RepositoryOperation::Merge => ("git merge --continue", &["commit", "--no-edit"]),
+            RepositoryOperation::Rebase => (
+                "git rebase --continue",
+                &["-c", "core.editor=true", "rebase", "--continue"],
+            ),
+            RepositoryOperation::CherryPick => (
+                "git cherry-pick --continue",
+                &["-c", "core.editor=true", "cherry-pick", "--continue"],
+            ),
+            RepositoryOperation::Revert => (
+                "git revert --continue",
+                &["-c", "core.editor=true", "revert", "--continue"],
+            ),
+        };
+        command.args(args);
+        read_stdout(command, label).await.map(|_| ())
+    }
+
+    async fn abort_operation(
+        &self,
+        root: &RepositoryRoot,
+        operation: RepositoryOperation,
+    ) -> Result<(), GitError> {
+        let (label, args): (&str, &[&str]) = match operation {
+            RepositoryOperation::Merge => ("git merge --abort", &["merge", "--abort"]),
+            RepositoryOperation::Rebase => ("git rebase --abort", &["rebase", "--abort"]),
+            RepositoryOperation::CherryPick => {
+                ("git cherry-pick --abort", &["cherry-pick", "--abort"])
+            }
+            RepositoryOperation::Revert => ("git revert --abort", &["revert", "--abort"]),
+        };
+        let mut command = self.command(root.as_path());
+        command.args(args);
+        read_stdout(command, label).await.map(|_| ())
+    }
+
+    async fn skip_operation(
+        &self,
+        root: &RepositoryRoot,
+        operation: RepositoryOperation,
+    ) -> Result<(), GitError> {
+        let (label, args): (&str, &[&str]) = match operation {
+            RepositoryOperation::Merge => {
+                return Err(GitError::Parse {
+                    operation: "git merge --skip",
+                    message: "merge has no skip operation; use continue or abort".into(),
+                });
+            }
+            RepositoryOperation::Rebase => (
+                "git rebase --skip",
+                &["-c", "core.editor=true", "rebase", "--skip"],
+            ),
+            RepositoryOperation::CherryPick => (
+                "git cherry-pick --skip",
+                &["-c", "core.editor=true", "cherry-pick", "--skip"],
+            ),
+            RepositoryOperation::Revert => (
+                "git revert --skip",
+                &["-c", "core.editor=true", "revert", "--skip"],
+            ),
+        };
+        let mut command = self.command(root.as_path());
+        command.args(args);
+        read_stdout(command, label).await.map(|_| ())
+    }
+
+    async fn quit_operation(
+        &self,
+        root: &RepositoryRoot,
+        operation: RepositoryOperation,
+    ) -> Result<(), GitError> {
+        let (label, args): (&str, &[&str]) = match operation {
+            RepositoryOperation::Merge => ("git merge --quit", &["merge", "--quit"]),
+            RepositoryOperation::Rebase => ("git rebase --quit", &["rebase", "--quit"]),
+            RepositoryOperation::CherryPick => {
+                ("git cherry-pick --quit", &["cherry-pick", "--quit"])
+            }
+            RepositoryOperation::Revert => ("git revert --quit", &["revert", "--quit"]),
+        };
+        let mut command = self.command(root.as_path());
+        command.args(args);
+        read_stdout(command, label).await.map(|_| ())
+    }
+
+    async fn commit(
+        &self,
+        root: &RepositoryRoot,
+        message: &str,
+        amend: bool,
+    ) -> Result<CommitOutcome, GitError> {
+        let operation = "git commit";
+        let args: &[&str] = if amend {
+            &["commit", "--file", "-", "--amend"]
+        } else {
+            &["commit", "--file", "-"]
+        };
+        self.commit_with_message(root, operation, args, message)
+            .await?;
+
+        let mut rev_parse = self.command(root.as_path());
+        rev_parse.args(["rev-parse", "--verify", "HEAD"]);
+        let stdout = read_stdout(rev_parse, "git rev-parse HEAD").await?;
+        let oid = trim_line_endings(&stdout);
+        if oid.is_empty() {
+            return Err(GitError::Parse {
+                operation: "git rev-parse HEAD",
+                message: "Git returned an empty commit object id".into(),
+            });
+        }
+        let oid = String::from_utf8(oid.to_vec()).map_err(|_| GitError::Parse {
+            operation: "git rev-parse HEAD",
+            message: "Git returned a commit object id that is not UTF-8".into(),
+        })?;
+
+        Ok(CommitOutcome { oid })
+    }
+}
+
+struct UnmergedStageEntry {
+    stage: ConflictStage,
+    oid: String,
+}
+
+/// Parse `git ls-files -u -z` records:
+/// `<mode> <object-id> <stage>\t<path>\0`.
+fn parse_unmerged_stage_entries(stdout: &[u8]) -> Result<Vec<UnmergedStageEntry>, String> {
+    let mut entries = Vec::new();
+    for record in stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let tab = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or_else(|| "unmerged index entry has no path separator".to_owned())?;
+        let metadata = std::str::from_utf8(&record[..tab])
+            .map_err(|_| "unmerged index entry metadata is not UTF-8".to_owned())?;
+        let mut fields = metadata.split(' ');
+        let _mode = fields
+            .next()
+            .ok_or_else(|| "unmerged index entry has no mode".to_owned())?;
+        let oid = fields
+            .next()
+            .filter(|oid| !oid.is_empty() && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(|| "unmerged index entry has an invalid object id".to_owned())?;
+        let stage = fields
+            .next()
+            .ok_or_else(|| "unmerged index entry has no stage".to_owned())?
+            .parse::<u8>()
+            .map_err(|_| "unmerged index entry has an invalid stage".to_owned())?;
+        if fields.next().is_some() {
+            return Err("unmerged index entry has unexpected metadata fields".into());
+        }
+        let stage = ConflictStage::from_number(stage)
+            .ok_or_else(|| format!("unmerged index entry has unsupported stage {stage}"))?;
+        entries.push(UnmergedStageEntry {
+            stage,
+            oid: oid.to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+async fn read_stdout(mut command: Command, operation: &'static str) -> Result<Vec<u8>, GitError> {
+    let output = command
+        .output()
+        .await
+        .map_err(|source| GitError::Spawn { operation, source })?;
+
+    if !output.status.success() {
+        return Err(GitError::CommandFailed {
+            operation,
+            exit_code: output.status.code(),
+            stderr: summarize_stderr(&output.stderr),
+        });
+    }
+
+    Ok(output.stdout)
+}
+
+fn is_git_override(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.get(..4))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+}
+
+fn trim_line_endings(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\r' | b'\n') {
+        end -= 1;
+    }
+    &bytes[..end]
+}
+
+fn read_rebase_metadata(rebase_dir: &Path, name: &str) -> Option<String> {
+    let bytes = std::fs::read(rebase_dir.join(name)).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn summarize_stderr(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim()
+        .chars()
+        .take(MAX_STDERR_CHARS)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghd_domain::FileChangeKind;
+    use std::fs;
+    use std::process::Command as StdCommand;
+
+    fn run_git(directory: &Path, args: &[&str]) {
+        let output = StdCommand::new("git")
+            .current_dir(directory)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("Git must be runnable for this test");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn repository() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("temp directory");
+        run_git(directory.path(), &["init", "-q"]);
+        run_git(directory.path(), &["config", "user.name", "Test User"]);
+        run_git(
+            directory.path(),
+            &["config", "user.email", "test@example.invalid"],
+        );
+        run_git(directory.path(), &["config", "core.autocrlf", "false"]);
+        directory
+    }
+
+    #[tokio::test]
+    async fn discovers_a_real_repository_and_reports_clean_and_dirty_status() {
+        let directory = repository();
+        let repo = directory.path();
+        fs::write(repo.join("tracked.txt"), "one\n").expect("write tracked file");
+        run_git(repo, &["add", "tracked.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "initial"]);
+
+        let engine = GitCliEngine::default();
+        let root = engine.discover(repo).await.expect("discover repository");
+        let clean = engine.status(&root).await.expect("clean status");
+        assert!(clean.files.is_empty());
+        assert!(clean.branch.head.is_some());
+        assert!(!clean.branch.unborn);
+
+        fs::write(repo.join("tracked.txt"), "two\n").expect("modify tracked file");
+        fs::write(repo.join("new.txt"), "new\n").expect("write untracked file");
+        run_git(repo, &["add", "tracked.txt"]);
+
+        let dirty = engine.status(&root).await.expect("dirty status");
+        let tracked = dirty
+            .files
+            .iter()
+            .find(|change| change.path.to_string_lossy() == "tracked.txt")
+            .expect("tracked change");
+        assert_eq!(tracked.kind, FileChangeKind::Modified);
+        assert!(tracked.staged);
+        assert!(!tracked.unstaged);
+
+        let untracked = dirty
+            .files
+            .iter()
+            .find(|change| change.path.to_string_lossy() == "new.txt")
+            .expect("untracked change");
+        assert_eq!(untracked.kind, FileChangeKind::Untracked);
+        assert!(!untracked.staged);
+        assert!(untracked.unstaged);
+    }
+
+    #[tokio::test]
+    async fn reports_rename_with_original_path() {
+        let directory = repository();
+        let repo = directory.path();
+        fs::write(repo.join("old.txt"), "content\n").expect("write file");
+        run_git(repo, &["add", "old.txt"]);
+        run_git(repo, &["commit", "-q", "-m", "initial"]);
+        run_git(repo, &["mv", "old.txt", "new.txt"]);
+
+        let engine = GitCliEngine::default();
+        let root = engine.discover(repo).await.expect("discover repository");
+        let status = engine.status(&root).await.expect("status");
+        let change = status
+            .files
+            .iter()
+            .find(|change| change.path.to_string_lossy() == "new.txt")
+            .expect("renamed change");
+
+        assert_eq!(change.kind, FileChangeKind::Renamed);
+        assert_eq!(
+            change.original_path.as_ref().unwrap().to_string_lossy(),
+            "old.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_outside_a_repository_is_classified_as_not_a_repository() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let engine = GitCliEngine::default();
+
+        let error = engine
+            .discover(directory.path())
+            .await
+            .expect_err("plain directory is not a repository");
+
+        assert!(matches!(error, GitError::NotARepository { .. }));
+    }
+
+    #[test]
+    fn unmerged_stage_parser_reads_metadata_and_rejects_unknown_stages() {
+        let parsed = parse_unmerged_stage_entries(
+            b"100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\ta.txt\0\
+              100644 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2\ta.txt\0\
+              100644 cccccccccccccccccccccccccccccccccccccccc 3\ta.txt\0",
+        )
+        .expect("valid ls-files -u output");
+        assert_eq!(
+            parsed.iter().map(|entry| entry.stage).collect::<Vec<_>>(),
+            vec![
+                ConflictStage::Base,
+                ConflictStage::Ours,
+                ConflictStage::Theirs
+            ]
+        );
+        assert_eq!(parsed[1].oid, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert!(
+            parse_unmerged_stage_entries(
+                b"100644 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 4\ta.txt\0"
+            )
+            .is_err()
+        );
+        assert!(parse_unmerged_stage_entries(b"not-an-entry\0").is_err());
+    }
+}

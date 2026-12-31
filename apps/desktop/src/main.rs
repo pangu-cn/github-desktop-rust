@@ -1,0 +1,11488 @@
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+
+use ghd_application::{AppError, RepositoryService};
+use ghd_contracts::{
+    BranchRefView, CommitSummaryView, ConflictDetailsView, ConflictStageView,
+    ConflictStageViewKind, DiffLineKindView, FileChangeKindView, FileChangeView, FileDiffView,
+    RebasePauseKindView, RepositoryOperationView, RepositoryView,
+};
+use ghd_domain::{DiffLineSelection, RebaseEmptyMode};
+use ghd_infra::GitCliEngine;
+use gpui::{
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, KeyBinding, Render, StyleRefinement,
+    Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
+};
+use gpui_platform::application;
+
+mod text_editor;
+
+use text_editor::{Editor, standard_actions};
+
+actions!(
+    ghd_text_input,
+    [Backspace, Delete, Left, Right, Home, End, Enter, Paste]
+);
+
+const BG: u32 = 0x0d1117;
+const PANEL: u32 = 0x131a24;
+const PANEL_ALT: u32 = 0x1a2431;
+const INPUT_BG: u32 = 0x0a0f16;
+const BORDER: u32 = 0x273444;
+const TEXT: u32 = 0xe6edf3;
+const MUTED: u32 = 0x8b9aad;
+const ACCENT: u32 = 0x6ea8fe;
+const ACCENT_DARK: u32 = 0x1f6feb;
+const GREEN: u32 = 0x3fb950;
+const RED: u32 = 0xf85149;
+const AMBER: u32 = 0xd29922;
+
+#[derive(Debug, Clone)]
+struct UiError {
+    code: String,
+    message: String,
+    recovery: Option<String>,
+}
+
+impl UiError {
+    fn from_app(error: AppError) -> Self {
+        let code = error.code().to_owned();
+        let recovery = error.recovery().map(str::to_owned);
+        Self {
+            code,
+            message: error.to_string(),
+            recovery,
+        }
+    }
+
+    fn local(code: &str, message: impl Into<String>, recovery: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+            recovery: Some(recovery.to_owned()),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: "internal".into(),
+            message: message.into(),
+            recovery: Some(
+                "Restart the application. If the problem persists, report the issue.".into(),
+            ),
+        }
+    }
+}
+
+struct WriteOutcome {
+    repository: RepositoryView,
+    message: String,
+    clear_commit_form: bool,
+    clear_branch_name: bool,
+    reset_history_selection: bool,
+}
+
+struct DesktopApp {
+    service: Arc<RepositoryService>,
+    runtime: tokio::runtime::Runtime,
+
+    path_value: Entity<String>,
+    message_value: Entity<String>,
+    branch_name_value: Entity<String>,
+    conflict_editor_value: Entity<String>,
+    reword_message_value: Entity<String>,
+    _conflict_editor_subscription: Subscription,
+    amend: bool,
+    reword_message_target: Option<String>,
+
+    repository: Option<RepositoryView>,
+    branches: Vec<BranchRefView>,
+    branches_loading: bool,
+    history: Vec<CommitSummaryView>,
+    history_loading: bool,
+    selected_branch: Option<String>,
+    selected_commit: Option<String>,
+    selected_commit_range: Option<Vec<String>>,
+    cherry_pick_allow_empty: bool,
+    rebase_empty_mode: RebaseEmptyMode,
+    selected_file: Option<String>,
+    pending_discard: Option<String>,
+    pending_delete_branch: Option<String>,
+    pending_operation_control: Option<PendingOperationControl>,
+    pending_operation_start: Option<PendingOperationStart>,
+    pending_conflict_side: Option<PendingConflictSide>,
+    pending_conflict_save: Option<PendingConflictSave>,
+    conflict_editor_path: Option<String>,
+    conflict_editor_baseline: Option<ConflictEditorBaseline>,
+    diff: Option<FileDiffView>,
+    selected_hunks: BTreeSet<usize>,
+    selected_lines: BTreeSet<DiffLineSelection>,
+    conflict: Option<ConflictDetailsView>,
+    conflict_show_combined_diff: bool,
+    diff_staged: Option<bool>,
+    diff_loading: bool,
+    diff_error: Option<UiError>,
+
+    working: bool,
+    writing: bool,
+    error: Option<UiError>,
+    status_message: String,
+
+    view_generation: u64,
+    branches_generation: u64,
+    history_generation: u64,
+    diff_generation: u64,
+}
+
+enum SelectedContent {
+    Diff(FileDiffView),
+    Conflict(ConflictDetailsView),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingOperationStart {
+    Rebase {
+        branch_full_name: String,
+        empty_mode: RebaseEmptyMode,
+    },
+    CherryPick {
+        commit_oid: String,
+        allow_empty: bool,
+    },
+    CherryPickRange {
+        commit_oids: Vec<String>,
+        allow_empty: bool,
+    },
+    Revert {
+        commit_oid: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOperationControl {
+    Abort(RepositoryOperationView),
+    Skip(RepositoryOperationView),
+    Quit(RepositoryOperationView),
+}
+
+impl PendingOperationControl {
+    fn operation(self) -> RepositoryOperationView {
+        match self {
+            Self::Abort(operation) | Self::Skip(operation) | Self::Quit(operation) => operation,
+        }
+    }
+
+    fn action_label(self) -> &'static str {
+        match self {
+            Self::Abort(_) => "abort",
+            Self::Skip(_) => "skip",
+            Self::Quit(_) => "quit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingConflictSide {
+    path: String,
+    stage: ConflictStageViewKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingConflictSave {
+    path: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConflictEditorBaseline {
+    Missing,
+    Text(String),
+}
+
+impl ConflictEditorBaseline {
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Missing => text.is_empty(),
+            Self::Text(saved) => saved == text,
+        }
+    }
+
+    fn expected_text(&self) -> Option<&str> {
+        match self {
+            Self::Missing => None,
+            Self::Text(saved) => Some(saved),
+        }
+    }
+}
+
+impl DesktopApp {
+    fn new(cx: &mut Context<Self>, initial_path: String) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ghd-git-worker")
+            .build()
+            .expect("failed to start the Git worker runtime");
+        let path_value = cx.new(|_| initial_path);
+        let message_value = cx.new(|_| String::new());
+        let branch_name_value = cx.new(|_| String::new());
+        let conflict_editor_value = cx.new(|_| String::new());
+        let reword_message_value = cx.new(|_| String::new());
+        let conflict_editor_subscription = cx.observe(&conflict_editor_value, |this, value, cx| {
+            if this
+                .pending_conflict_save
+                .as_ref()
+                .is_some_and(|pending| pending.text != *value.read(cx))
+            {
+                this.pending_conflict_save = None;
+                this.status_message =
+                    "The conflict draft changed; review it and select Save changes again.".into();
+            }
+            cx.notify();
+        });
+        Self {
+            service: Arc::new(RepositoryService::new(Arc::new(GitCliEngine::default()))),
+            runtime,
+            path_value,
+            message_value,
+            branch_name_value,
+            conflict_editor_value,
+            reword_message_value,
+            _conflict_editor_subscription: conflict_editor_subscription,
+            amend: false,
+            reword_message_target: None,
+            repository: None,
+            branches: Vec::new(),
+            branches_loading: false,
+            history: Vec::new(),
+            history_loading: false,
+            selected_branch: None,
+            selected_commit: None,
+            selected_commit_range: None,
+            cherry_pick_allow_empty: false,
+            rebase_empty_mode: RebaseEmptyMode::Drop,
+            selected_file: None,
+            pending_discard: None,
+            pending_delete_branch: None,
+            pending_operation_control: None,
+            pending_operation_start: None,
+            pending_conflict_side: None,
+            pending_conflict_save: None,
+            conflict_editor_path: None,
+            conflict_editor_baseline: None,
+            diff: None,
+            selected_hunks: BTreeSet::new(),
+            selected_lines: BTreeSet::new(),
+            conflict: None,
+            conflict_show_combined_diff: false,
+            diff_staged: None,
+            diff_loading: false,
+            diff_error: None,
+            working: false,
+            writing: false,
+            error: None,
+            status_message: "Open a local Git repository to begin.".into(),
+            view_generation: 0,
+            branches_generation: 0,
+            history_generation: 0,
+            diff_generation: 0,
+        }
+    }
+
+    fn conflict_editor_editable(details: &ConflictDetailsView) -> bool {
+        !details.worktree_present || details.worktree_text.is_some()
+    }
+
+    fn unsaved_conflict_draft(&self, cx: &App) -> bool {
+        let Some(baseline) = self.conflict_editor_baseline.as_ref() else {
+            return false;
+        };
+        self.conflict_editor_path.is_some()
+            && !baseline.matches(self.conflict_editor_value.read(cx).as_str())
+    }
+
+    fn reset_conflict_editor_state(&mut self, cx: &mut Context<Self>) {
+        self.conflict_editor_path = None;
+        self.conflict_editor_baseline = None;
+        self.pending_conflict_save = None;
+        if !self.conflict_editor_value.read(cx).is_empty() {
+            self.conflict_editor_value.update(cx, |value, cx| {
+                value.clear();
+                cx.notify();
+            });
+        }
+    }
+
+    fn install_conflict_details(&mut self, details: ConflictDetailsView, cx: &mut Context<Self>) {
+        let path = details.path.clone();
+        let next_baseline = if !details.worktree_present {
+            Some(ConflictEditorBaseline::Missing)
+        } else {
+            details
+                .worktree_text
+                .clone()
+                .map(ConflictEditorBaseline::Text)
+        };
+        let keep_draft = self.unsaved_conflict_draft(cx)
+            && self.conflict_editor_path.as_deref() == Some(path.as_str())
+            && next_baseline.is_some();
+        if keep_draft {
+            // A failed save still refreshes the authoritative snapshot.
+            // Keep the user's draft, but compare it with the new worktree
+            // baseline rather than the stale text that was loaded earlier.
+            self.conflict_editor_baseline = next_baseline;
+        } else if let Some(baseline) = next_baseline {
+            let initial = match &baseline {
+                ConflictEditorBaseline::Missing => String::new(),
+                ConflictEditorBaseline::Text(text) => text.clone(),
+            };
+            if self.conflict_editor_value.read(cx).as_str() != initial {
+                self.conflict_editor_value.update(cx, |value, cx| {
+                    *value = initial;
+                    cx.notify();
+                });
+            }
+            self.conflict_editor_path = Some(path);
+            self.conflict_editor_baseline = Some(baseline);
+        } else {
+            // Binary or non-UTF-8 worktree content cannot be edited as text.
+            self.reset_conflict_editor_state(cx);
+        }
+        self.pending_conflict_save = None;
+        self.conflict = Some(details);
+    }
+
+    fn block_on_unsaved_conflict_draft(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        if !self.unsaved_conflict_draft(cx) {
+            return false;
+        }
+        self.error = Some(UiError::local(
+            "invalid_input",
+            format!("unsaved conflict edits must be saved or discarded before you {action}"),
+            "Select Save changes in the conflict editor to write the draft, or select Discard draft first.",
+        ));
+        self.status_message =
+            format!("Unsaved conflict edits. Save or discard the draft before you {action}.");
+        cx.notify();
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Commands sent from the GPUI view.
+    // ------------------------------------------------------------------
+
+    fn open_repository(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("open another repository", cx) {
+            return;
+        }
+        let path = self.path_value.read(cx).trim().to_owned();
+        if path.is_empty() {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "Enter the path to a local Git repository.",
+                "Type or paste an absolute or relative path, then press Open.",
+            ));
+            self.status_message = "Enter a repository path first.".into();
+            cx.notify();
+            return;
+        }
+
+        let service = self.service.clone();
+        self.working = true;
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.error = None;
+        self.diff_error = None;
+        self.status_message = "Opening repository...".into();
+        cx.notify();
+
+        let join = self
+            .runtime
+            .spawn(async move { service.open_repository(Path::new(&path)).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                match outcome {
+                    Ok(view) => {
+                        this.reset_conflict_editor_state(cx);
+                        this.selected_branch = None;
+                        this.selected_file = None;
+                        this.conflict_show_combined_diff = false;
+                        this.diff = None;
+                        this.conflict = None;
+                        this.diff_staged = None;
+                        this.branches.clear();
+                        this.history.clear();
+                        this.install_view(view, cx);
+                        this.error = None;
+                        this.status_message =
+                            "Repository opened. Reading branches, history, and changes...".into();
+                        this.reload_workspace(cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                        this.status_message = "Could not open the repository.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_repository(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("refresh the repository", cx) {
+            return;
+        }
+        if self.repository.is_none() {
+            self.status_message = "Open a repository before refreshing.".into();
+            cx.notify();
+            return;
+        }
+        self.error = None;
+        self.diff_error = None;
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.start_refresh(cx, false);
+    }
+
+    /// Refresh the real Git state after a failed write. Never retry the write.
+    fn start_refresh(&mut self, cx: &mut Context<Self>, after_failure: bool) {
+        let Some(repository) = self.repository.as_ref() else {
+            self.working = false;
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let service = self.service.clone();
+
+        self.working = true;
+        if !after_failure {
+            self.error = None;
+            self.diff_error = None;
+            self.status_message = "Refreshing repository from Git...".into();
+        } else {
+            self.status_message = "Refreshing repository state after the failed write...".into();
+        }
+        cx.notify();
+
+        let worker_repository_id = repository_id.clone();
+        let join = self
+            .runtime
+            .spawn(async move { service.get_repository_view(&worker_repository_id).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.working = false;
+                this.writing = false;
+
+                if this.repository.as_ref().map(|repo| repo.repository_id.as_str())
+                    != Some(repository_id.as_str())
+                {
+                    cx.notify();
+                    return;
+                }
+
+                match outcome {
+                    Ok(view) => {
+                        this.install_view(view, cx);
+                        this.status_message = if after_failure {
+                            "The repository was refreshed from Git. Review it before trying again."
+                                .into()
+                        } else {
+                            "Repository view refreshed from Git.".into()
+                        };
+                        this.reload_workspace(cx);
+                    }
+                    Err(error) => {
+                        if after_failure {
+                            this.status_message = "The write failed and the repository could not be refreshed. Reopen the repository.".into();
+                        } else {
+                            this.error = Some(error);
+                            this.status_message = "Could not refresh the repository.".into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_branch(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working || self.selected_branch.as_deref() == Some(full_name.as_str()) {
+            return;
+        }
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.selected_commit = None;
+        self.selected_commit_range = None;
+        self.cherry_pick_allow_empty = false;
+        self.rebase_empty_mode = RebaseEmptyMode::Drop;
+        self.selected_branch = Some(full_name);
+        self.history.clear();
+        self.load_history(cx);
+        cx.notify();
+    }
+
+    fn select_commit(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || !self.history.iter().any(|commit| commit.oid == oid) {
+            return;
+        }
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.selected_commit_range = None;
+        self.cherry_pick_allow_empty = false;
+        if self.selected_commit.as_deref() == Some(oid.as_str()) {
+            self.selected_commit = None;
+            self.status_message = "Commit selection cleared.".into();
+        } else {
+            self.selected_commit = Some(oid);
+            self.status_message =
+                "Commit selected. Choose Cherry-pick or Revert below the history.".into();
+        }
+        cx.notify();
+    }
+
+    fn extend_commit_selection(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.selected_commit.is_none() {
+            self.select_commit(oid, cx);
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() {
+            return;
+        }
+        let Some(anchor) = self.selected_commit.clone() else {
+            return;
+        };
+        if anchor == oid {
+            if self.selected_commit_range.take().is_some() {
+                self.status_message =
+                    "Cherry-pick range cleared; the single commit remains selected.".into();
+                cx.notify();
+            }
+            return;
+        }
+        if !self.history.iter().any(|commit| commit.oid == oid) {
+            return;
+        }
+        match linear_commit_chain_between(&self.history, &anchor, &oid) {
+            Ok(Some(chain)) if chain.len() >= 2 => {
+                let count = chain.len();
+                self.pending_discard = None;
+                self.pending_delete_branch = None;
+                self.pending_operation_control = None;
+                self.pending_operation_start = None;
+                self.pending_conflict_side = None;
+                self.selected_commit_range = Some(chain);
+                self.status_message = format!(
+                    "{count} commits selected for Cherry-pick, oldest to newest. Review the range button."
+                );
+                cx.notify();
+            }
+            Ok(Some(_)) => {
+                self.reject_commit_range(
+                    "the selected commits did not produce a multi-commit range",
+                    cx,
+                );
+            }
+            Ok(None) => {
+                self.reject_commit_range(
+                    "the selected commits are not on one first-parent chain in the loaded history",
+                    cx,
+                );
+            }
+            Err(reason) => self.reject_commit_range(reason, cx),
+        }
+    }
+
+    fn reject_commit_range(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.error = Some(UiError::local(
+            "invalid_input",
+            format!("cannot select that Cherry-pick range: {reason}"),
+            "Shift-click a commit on the same non-merge first-parent chain in the loaded history. Merge commits and gaps are not allowed.",
+        ));
+        self.status_message =
+            "Cherry-pick range selection rejected. The previous selection was kept.".into();
+        cx.notify();
+    }
+
+    fn toggle_cherry_pick_allow_empty(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        let Some(oid) = self.selected_commit.as_deref() else {
+            return;
+        };
+        if !self
+            .history
+            .iter()
+            .any(|commit| commit.oid == oid && commit.parent_oids.len() <= 1)
+        {
+            return;
+        }
+        self.cherry_pick_allow_empty = !self.cherry_pick_allow_empty;
+        self.status_message = if self.cherry_pick_allow_empty {
+            "Cherry-pick will use --allow-empty to preserve initially empty commits.".into()
+        } else {
+            "Cherry-pick will use Git's default empty-commit behavior.".into()
+        };
+        cx.notify();
+    }
+
+    fn select_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("switch to another file", cx) {
+            return;
+        }
+        let Some(view) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(file) = view.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        let staged = !file.unstaged;
+        self.conflict_show_combined_diff = false;
+        self.selected_file = Some(path);
+        self.diff_staged = Some(staged);
+        self.load_selected_diff(cx);
+        cx.notify();
+    }
+
+    fn set_diff_mode(&mut self, staged: bool, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("switch diff sides", cx) {
+            return;
+        }
+        let Some(view) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(file) = self
+            .selected_file
+            .as_deref()
+            .and_then(|path| view.files.iter().find(|file| file.path == path))
+        else {
+            return;
+        };
+        if self.diff_staged == Some(staged)
+            || (staged && !file.staged)
+            || (!staged && !file.unstaged)
+        {
+            return;
+        }
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.diff_staged = Some(staged);
+        self.load_selected_diff(cx);
+        cx.notify();
+    }
+
+    fn set_conflict_view_mode(&mut self, combined: bool, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(view) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.as_deref() else {
+            return;
+        };
+        if !view
+            .files
+            .iter()
+            .any(|file| file.path == path && file.conflicted)
+            || self.conflict_show_combined_diff == combined
+        {
+            return;
+        }
+        self.conflict_show_combined_diff = combined;
+        cx.notify();
+    }
+
+    fn request_stage(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Staging {path}...");
+        let failure = format!("Could not stage {path}");
+        let success = format!("Staged {path}.");
+        let operation = async move {
+            service
+                .stage_file(&repository_id, revision, &path)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_unstage(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Unstaging {path}...");
+        let failure = format!("Could not unstage {path}");
+        let success = format!("Unstaged {path}.");
+        let operation = async move {
+            service
+                .unstage_file(&repository_id, revision, &path)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_stage_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        self.request_hunk_stage(false, hunk_index, cx);
+    }
+
+    fn request_unstage_hunk(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        self.request_hunk_stage(true, hunk_index, cx);
+    }
+
+    fn request_hunk_stage(
+        &mut self,
+        source_staged: bool,
+        hunk_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        if if source_staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.staged != source_staged || diff.is_binary {
+            return;
+        }
+        if hunk_index >= diff.hunks.len() {
+            return;
+        }
+        let fingerprint = diff.diff_fingerprint();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let hunk_number = hunk_index + 1;
+        let (pending, failure, success) = if source_staged {
+            (
+                format!("Unstaging hunk {hunk_number} of {path}..."),
+                format!("Could not unstage hunk {hunk_number} of {path}"),
+                format!("Unstaged hunk {hunk_number} of {path}."),
+            )
+        } else {
+            (
+                format!("Staging hunk {hunk_number} of {path}..."),
+                format!("Could not stage hunk {hunk_number} of {path}"),
+                format!("Staged hunk {hunk_number} of {path}."),
+            )
+        };
+        let operation = async move {
+            let result = if source_staged {
+                service
+                    .unstage_hunk(&repository_id, revision, &path, hunk_index, &fingerprint)
+                    .await
+            } else {
+                service
+                    .stage_hunk(&repository_id, revision, &path, hunk_index, &fingerprint)
+                    .await
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: false,
+            })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn toggle_hunk_selection(&mut self, hunk_index: usize, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.is_binary {
+            return;
+        }
+        if if diff.staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        if hunk_index >= diff.hunks.len() {
+            return;
+        }
+        let selected = if !self.selected_hunks.remove(&hunk_index) {
+            self.selected_lines.clear();
+            self.selected_hunks.insert(hunk_index);
+            true
+        } else {
+            false
+        };
+        let count = self.selected_hunks.len();
+        self.status_message = if count == 0 {
+            format!("No hunks selected for {path}.")
+        } else if selected {
+            format!("{count} hunk(s) selected in {path}.")
+        } else {
+            format!("{count} hunk(s) still selected in {path}.")
+        };
+        cx.notify();
+    }
+
+    fn toggle_line_selection(
+        &mut self,
+        hunk_index: usize,
+        line_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.is_binary {
+            return;
+        }
+        if if diff.staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        let Some(line) = diff
+            .hunks
+            .get(hunk_index)
+            .and_then(|hunk| hunk.lines.get(line_index))
+        else {
+            return;
+        };
+        if !matches!(
+            line.kind,
+            DiffLineKindView::Addition | DiffLineKindView::Deletion
+        ) {
+            return;
+        }
+        let selection = DiffLineSelection {
+            hunk_index,
+            line_index,
+        };
+        let selected = if !self.selected_lines.remove(&selection) {
+            self.selected_hunks.clear();
+            self.selected_lines.insert(selection);
+            true
+        } else {
+            false
+        };
+        let count = self.selected_lines.len();
+        self.status_message = if count == 0 {
+            format!("No diff lines selected for {path}.")
+        } else if selected {
+            format!("{count} line(s) selected in {path}.")
+        } else {
+            format!("{count} line(s) still selected in {path}.")
+        };
+        cx.notify();
+    }
+
+    fn clear_diff_selection(&mut self, cx: &mut Context<Self>) {
+        if self.working || (self.selected_hunks.is_empty() && self.selected_lines.is_empty()) {
+            return;
+        }
+        self.selected_hunks.clear();
+        self.selected_lines.clear();
+        self.status_message = "Diff selection cleared.".into();
+        cx.notify();
+    }
+
+    fn request_selected_hunks(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.is_binary {
+            return;
+        }
+        let source_staged = diff.staged;
+        if if source_staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        if !self.selected_lines.is_empty()
+            || self.selected_hunks.is_empty()
+            || self
+                .selected_hunks
+                .iter()
+                .any(|index| *index >= diff.hunks.len())
+        {
+            return;
+        }
+        let hunk_indices: Vec<usize> = self.selected_hunks.iter().copied().collect();
+        let count = hunk_indices.len();
+        let fingerprint = diff.diff_fingerprint();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let (pending, failure, success) = if source_staged {
+            (
+                format!("Unstaging {count} selected hunks of {path}..."),
+                format!("Could not unstage the selected hunks of {path}"),
+                format!("Unstaged {count} selected hunks of {path}."),
+            )
+        } else {
+            (
+                format!("Staging {count} selected hunks of {path}..."),
+                format!("Could not stage the selected hunks of {path}"),
+                format!("Staged {count} selected hunks of {path}."),
+            )
+        };
+        let operation = async move {
+            let result = if source_staged {
+                service
+                    .unstage_hunks(&repository_id, revision, &path, &hunk_indices, &fingerprint)
+                    .await
+            } else {
+                service
+                    .stage_hunks(&repository_id, revision, &path, &hunk_indices, &fingerprint)
+                    .await
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: false,
+            })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_selected_lines(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(path) = self.selected_file.clone() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if file.conflicted || file.kind != FileChangeKindView::Modified {
+            return;
+        }
+        let Some(diff) = self.diff.as_ref() else {
+            return;
+        };
+        if diff.path != path || diff.is_binary {
+            return;
+        }
+        let source_staged = diff.staged;
+        if if source_staged {
+            !file.staged
+        } else {
+            !file.unstaged
+        } {
+            return;
+        }
+        if self.selected_lines.is_empty()
+            || !self.selected_hunks.is_empty()
+            || !self.selected_lines.iter().all(|selection| {
+                diff.hunks
+                    .get(selection.hunk_index)
+                    .and_then(|hunk| hunk.lines.get(selection.line_index))
+                    .is_some_and(|line| {
+                        matches!(
+                            line.kind,
+                            DiffLineKindView::Addition | DiffLineKindView::Deletion
+                        )
+                    })
+            })
+        {
+            return;
+        }
+        let line_selections: Vec<DiffLineSelection> = self.selected_lines.iter().copied().collect();
+        let count = line_selections.len();
+        let fingerprint = diff.diff_fingerprint();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let (pending, failure, success) = if source_staged {
+            (
+                format!("Unstaging {count} selected lines of {path}..."),
+                format!("Could not unstage the selected lines of {path}"),
+                format!("Unstaged {count} selected lines of {path}."),
+            )
+        } else {
+            (
+                format!("Staging {count} selected lines of {path}..."),
+                format!("Could not stage the selected lines of {path}"),
+                format!("Staged {count} selected lines of {path}."),
+            )
+        };
+        let operation = async move {
+            let result = if source_staged {
+                service
+                    .unstage_lines(
+                        &repository_id,
+                        revision,
+                        &path,
+                        &line_selections,
+                        &fingerprint,
+                    )
+                    .await
+            } else {
+                service
+                    .stage_lines(
+                        &repository_id,
+                        revision,
+                        &path,
+                        &line_selections,
+                        &fingerprint,
+                    )
+                    .await
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: false,
+            })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_discard_confirmation(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            return;
+        };
+        if !file.unstaged || file.conflicted || file.original_path.is_some() {
+            return;
+        }
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.pending_discard = Some(path.clone());
+        self.status_message =
+            format!("Review the confirmation before discarding unstaged changes to {path}.");
+        cx.notify();
+    }
+
+    fn cancel_discard(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.pending_discard.take().is_some() {
+            self.status_message = "Discard cancelled. No file was changed.".into();
+            cx.notify();
+        }
+    }
+
+    fn confirm_discard(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(path) = self.pending_discard.clone() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Discarding unstaged changes to {path}...");
+        let failure = format!("Could not discard unstaged changes to {path}");
+        let success = format!("Discarded unstaged changes to {path}.");
+        let operation = async move {
+            service
+                .discard_unstaged_file(&repository_id, revision, &path)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_create_branch(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let name = self.branch_name_value.read(cx).trim().to_owned();
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.branch.unborn {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "create a first commit before creating another branch",
+                "Commit at least one change, then create a branch.",
+            ));
+            self.status_message = "The first commit is required before creating a branch.".into();
+            cx.notify();
+            return;
+        }
+        if name.is_empty() {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "branch name must not be empty",
+                "Type a branch name, then press Create.",
+            ));
+            self.status_message = "Enter a branch name first.".into();
+            cx.notify();
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Creating and switching to branch {name}...");
+        let failure = format!("Could not create branch {name}");
+        let success = format!("Created and switched to branch {name}.");
+        let operation = async move {
+            service
+                .create_branch(&repository_id, revision, &name)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: true,
+                    reset_history_selection: true,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_switch_branch(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let display_name = full_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&full_name)
+            .to_owned();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Switching to branch {display_name}...");
+        let failure = format!("Could not switch to branch {display_name}");
+        let success = format!("Switched to branch {display_name}.");
+        let operation = async move {
+            service
+                .switch_branch(&repository_id, revision, &full_name)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: true,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_delete_branch_confirmation(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.repository.is_none() {
+            return;
+        }
+        let Some(branch) = self
+            .branches
+            .iter()
+            .find(|branch| branch.full_name == full_name)
+        else {
+            return;
+        };
+        if branch.kind != ghd_contracts::BranchKindView::Local || branch.is_head {
+            return;
+        }
+        self.pending_discard = None;
+        self.pending_delete_branch = Some(full_name);
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.status_message = format!(
+            "Review the confirmation before deleting branch {}.",
+            branch.name
+        );
+        cx.notify();
+    }
+
+    fn cancel_delete_branch(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.pending_delete_branch.take().is_some() {
+            self.status_message = "Branch deletion cancelled. No branch was changed.".into();
+            cx.notify();
+        }
+    }
+
+    fn confirm_delete_branch(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(full_name) = self.pending_delete_branch.clone() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let display_name = full_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&full_name)
+            .to_owned();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Deleting branch {display_name}...");
+        let failure = format!("Could not delete branch {display_name}");
+        let success = format!("Deleted branch {display_name}.");
+        let operation = async move {
+            service
+                .delete_branch(&repository_id, revision, &full_name)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: true,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_merge_branch(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() {
+            return;
+        }
+        let display_name = full_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&full_name)
+            .to_owned();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Merging branch {display_name}...");
+        let failure = format!("Merge of branch {display_name} did not complete cleanly");
+        let success = format!("Merged branch {display_name}.");
+        let operation = async move {
+            service
+                .merge_branch(&repository_id, revision, &full_name)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: true,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_rebase_branch_confirmation(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        let Some(target) = self.branches.iter().find(|branch| {
+            branch.full_name == full_name
+                && branch.kind == ghd_contracts::BranchKindView::Local
+                && !branch.is_head
+        }) else {
+            return;
+        };
+        let target_name = target.name.clone();
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_conflict_side = None;
+        self.pending_operation_start = Some(PendingOperationStart::Rebase {
+            branch_full_name: full_name,
+            empty_mode: self.rebase_empty_mode,
+        });
+        self.status_message = format!(
+            "Review the confirmation before rebasing onto {target_name} with {}.",
+            rebase_empty_mode_label(self.rebase_empty_mode)
+        );
+        cx.notify();
+    }
+
+    fn set_rebase_empty_mode(&mut self, mode: RebaseEmptyMode, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        self.rebase_empty_mode = mode;
+        if let Some(PendingOperationStart::Rebase { empty_mode, .. }) =
+            self.pending_operation_start.as_mut()
+        {
+            *empty_mode = mode;
+        }
+        self.status_message = format!(
+            "Rebase empty-commit mode: {}.",
+            rebase_empty_mode_label(mode)
+        );
+        cx.notify();
+    }
+
+    fn request_cherry_pick_commit_confirmation(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        if self.selected_commit.as_deref() != Some(oid.as_str())
+            || !self
+                .history
+                .iter()
+                .any(|commit| commit.oid == oid && commit.parent_oids.len() <= 1)
+        {
+            return;
+        }
+        let short = short_oid(&oid);
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_conflict_side = None;
+        let allow_empty = self.cherry_pick_allow_empty;
+        let active_range = self
+            .selected_commit_range
+            .as_ref()
+            .filter(|range| range.len() >= 2)
+            .cloned();
+        if let Some(range_oids) = active_range {
+            if !range_oids.iter().any(|commit_oid| commit_oid == &oid) {
+                return;
+            }
+            let chain = linear_commit_chain_between(
+                &self.history,
+                &range_oids[0],
+                &range_oids[range_oids.len() - 1],
+            );
+            if !matches!(chain, Ok(Some(chain)) if chain == range_oids) {
+                self.reject_commit_range(
+                    "the selected range is no longer a contiguous first-parent chain in the loaded history",
+                    cx,
+                );
+                return;
+            }
+            let count = range_oids.len();
+            self.pending_operation_start = Some(PendingOperationStart::CherryPickRange {
+                commit_oids: range_oids,
+                allow_empty,
+            });
+            self.status_message = if allow_empty {
+                format!(
+                    "Review the confirmation before cherry-picking {count} commits with --allow-empty."
+                )
+            } else {
+                format!("Review the confirmation before cherry-picking {count} commits.")
+            };
+        } else {
+            self.pending_operation_start = Some(PendingOperationStart::CherryPick {
+                commit_oid: oid,
+                allow_empty,
+            });
+            self.status_message = if allow_empty {
+                format!("Review the confirmation before cherry-picking {short} with --allow-empty.")
+            } else {
+                format!("Review the confirmation before cherry-picking {short}.")
+            };
+        }
+        cx.notify();
+    }
+
+    fn request_revert_commit_confirmation(&mut self, oid: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        if self.selected_commit.as_deref() != Some(oid.as_str())
+            || !self
+                .history
+                .iter()
+                .any(|commit| commit.oid == oid && commit.parent_oids.len() <= 1)
+        {
+            return;
+        }
+        let short = short_oid(&oid);
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_conflict_side = None;
+        self.pending_operation_start = Some(PendingOperationStart::Revert { commit_oid: oid });
+        self.status_message = format!("Review the confirmation before reverting {short}.");
+        cx.notify();
+    }
+
+    fn cancel_start_operation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.pending_operation_start.take().is_some() {
+            self.status_message = "Operation start cancelled. No Git command was run.".into();
+            cx.notify();
+        }
+    }
+
+    fn confirm_start_operation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(pending) = self.pending_operation_start.clone() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() {
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let (pending_message, failure_message, success_message) = match &pending {
+            PendingOperationStart::Rebase {
+                branch_full_name, ..
+            } => {
+                let target = branch_full_name
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch_full_name);
+                (
+                    format!("Rebasing onto {target}..."),
+                    format!("Rebase onto {target} did not complete cleanly"),
+                    format!("Rebased the current branch onto {target}."),
+                )
+            }
+            PendingOperationStart::CherryPick { commit_oid, .. } => {
+                let short = short_oid(commit_oid);
+                (
+                    format!("Cherry-picking {short}..."),
+                    format!("Cherry-pick of {short} did not complete cleanly"),
+                    format!("Cherry-picked {short}."),
+                )
+            }
+            PendingOperationStart::CherryPickRange { commit_oids, .. } => {
+                let count = commit_oids.len();
+                (
+                    format!("Cherry-picking {count} commits..."),
+                    "Cherry-pick range did not complete cleanly".to_owned(),
+                    format!("Cherry-picked {count} commits."),
+                )
+            }
+            PendingOperationStart::Revert { commit_oid } => {
+                let short = short_oid(commit_oid);
+                (
+                    format!("Reverting {short}..."),
+                    format!("Revert of {short} did not complete cleanly"),
+                    format!("Reverted {short}."),
+                )
+            }
+        };
+        let operation = async move {
+            let result = match pending {
+                PendingOperationStart::Rebase {
+                    branch_full_name,
+                    empty_mode,
+                } => {
+                    service
+                        .rebase_branch_with_empty_mode(
+                            &repository_id,
+                            revision,
+                            &branch_full_name,
+                            empty_mode,
+                        )
+                        .await
+                }
+                PendingOperationStart::CherryPick {
+                    commit_oid,
+                    allow_empty,
+                } => {
+                    service
+                        .cherry_pick_commit(&repository_id, revision, &commit_oid, allow_empty)
+                        .await
+                }
+                PendingOperationStart::CherryPickRange {
+                    commit_oids,
+                    allow_empty,
+                } => {
+                    service
+                        .cherry_pick_commits(&repository_id, revision, &commit_oids, allow_empty)
+                        .await
+                }
+                PendingOperationStart::Revert { commit_oid } => {
+                    service
+                        .revert_commit(&repository_id, revision, &commit_oid)
+                        .await
+                }
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success_message,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: true,
+            })
+        };
+        self.run_write(cx, pending_message, failure_message, operation);
+    }
+
+    fn request_take_conflict_side_confirmation(
+        &mut self,
+        path: String,
+        stage: ConflictStageViewKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("take a conflict side", cx) {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if !matches!(
+            stage,
+            ConflictStageViewKind::Ours | ConflictStageViewKind::Theirs
+        ) || !repository
+            .files
+            .iter()
+            .any(|file| file.path == path && file.conflicted)
+        {
+            return;
+        }
+        let Some(details) = self.conflict.as_ref() else {
+            return;
+        };
+        if details.path != path || !details.stages.iter().any(|entry| entry.stage == stage) {
+            return;
+        }
+        let label = stage.label();
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.pending_conflict_save = None;
+        self.pending_conflict_side = Some(PendingConflictSide {
+            path: path.clone(),
+            stage,
+        });
+        self.status_message = format!("Review the confirmation before taking {label} for {path}.");
+        cx.notify();
+    }
+
+    fn cancel_take_conflict_side(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.pending_conflict_side.take().is_some() {
+            self.status_message =
+                "Taking a conflict side was cancelled. The working tree was not changed.".into();
+            cx.notify();
+        }
+    }
+
+    fn confirm_take_conflict_side(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(pending) = self.pending_conflict_side.clone() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if !repository
+            .files
+            .iter()
+            .any(|file| file.path == pending.path && file.conflicted)
+        {
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let label = pending.stage.label();
+        let path = pending.path.clone();
+        let stage = pending.stage;
+        let pending_message = format!("Taking {label} for {path}...");
+        let failure_message = format!("Could not take {label} for {path}");
+        let success_message =
+            format!("Took {label} for {path}. Review the file, then mark it resolved.");
+        let operation = async move {
+            service
+                .take_conflict_side(&repository_id, revision, &path, stage)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success_message,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_write(cx, pending_message, failure_message, operation);
+    }
+
+    fn request_save_conflict_draft(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(details) = self.conflict.as_ref() else {
+            return;
+        };
+        let Some(path) = self.conflict_editor_path.clone() else {
+            return;
+        };
+        if details.path != path
+            || !Self::conflict_editor_editable(details)
+            || !self.unsaved_conflict_draft(cx)
+        {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if !repository
+            .files
+            .iter()
+            .any(|file| file.path == path && file.conflicted)
+        {
+            return;
+        }
+        let text = self.conflict_editor_value.read(cx).clone();
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.pending_conflict_save = Some(PendingConflictSave {
+            path: path.clone(),
+            text,
+        });
+        self.status_message =
+            format!("Review the confirmation before saving your edits to {path}.");
+        cx.notify();
+    }
+
+    fn cancel_save_conflict_draft(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.pending_conflict_save.take().is_some() {
+            self.status_message =
+                "Saving the conflict draft was cancelled. The working tree was not changed.".into();
+            cx.notify();
+        }
+    }
+
+    fn discard_conflict_draft(&mut self, cx: &mut Context<Self>) {
+        if self.working || !self.unsaved_conflict_draft(cx) {
+            return;
+        }
+        let Some(baseline) = self.conflict_editor_baseline.as_ref() else {
+            return;
+        };
+        let original = match baseline {
+            ConflictEditorBaseline::Missing => String::new(),
+            ConflictEditorBaseline::Text(saved) => saved.clone(),
+        };
+        self.pending_conflict_save = None;
+        self.conflict_editor_value.update(cx, |value, cx| {
+            *value = original;
+            cx.notify();
+        });
+        self.status_message =
+            "Discarded the unsaved conflict draft. The working tree was not changed.".into();
+        cx.notify();
+    }
+
+    fn confirm_save_conflict_draft(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(pending) = self.pending_conflict_save.clone() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(details) = self.conflict.as_ref() else {
+            return;
+        };
+        let current_text = self.conflict_editor_value.read(cx).clone();
+        if self.conflict_editor_path.as_deref() != Some(pending.path.as_str())
+            || details.path != pending.path
+            || !Self::conflict_editor_editable(details)
+            || current_text != pending.text
+            || !repository
+                .files
+                .iter()
+                .any(|file| file.path == pending.path && file.conflicted)
+        {
+            self.pending_conflict_save = None;
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "the conflict draft changed before it could be saved",
+                "Review the draft and select Save changes again.",
+            ));
+            self.status_message =
+                "The conflict draft changed before saving. Review it and try again.".into();
+            cx.notify();
+            return;
+        }
+        let expected_text = match self.conflict_editor_baseline.as_ref() {
+            Some(baseline) => baseline.expected_text().map(str::to_owned),
+            None => return,
+        };
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let path = pending.path.clone();
+        let text = pending.text.clone();
+        let pending_message = format!("Saving your edits to {path}...");
+        let failure_message = format!("Could not save your conflict edits to {path}");
+        let success_message = format!(
+            "Saved your edits to {path}. The index is still unmerged; review the file and mark it resolved."
+        );
+        let operation = async move {
+            service
+                .save_conflict_worktree_file(
+                    &repository_id,
+                    revision,
+                    &path,
+                    expected_text.as_deref(),
+                    &text,
+                )
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success_message,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_conflict_save_write(cx, pending_message, failure_message, operation);
+    }
+
+    fn request_mark_conflict_resolved(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if !repository
+            .files
+            .iter()
+            .any(|file| file.path == path && file.conflicted)
+        {
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = format!("Marking {path} as resolved...");
+        let failure = format!("Could not mark {path} as resolved");
+        let success = format!("Marked {path} as resolved.");
+        let operation = async move {
+            service
+                .mark_conflict_resolved(&repository_id, revision, &path)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: false,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_continue_operation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let Some(pending_operation) = repository.operation else {
+            return;
+        };
+        if repository.files.iter().any(|file| file.conflicted) {
+            return;
+        }
+        let title = operation_title(pending_operation);
+        let label = pending_operation.label();
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let reword_pause = pending_operation == RepositoryOperationView::Rebase
+            && repository
+                .rebase_pause
+                .as_ref()
+                .is_some_and(|pause| pause.kind == RebasePauseKindView::Reword);
+        let reword_message = if reword_pause {
+            let message = self.reword_message_value.read(cx).trim().to_owned();
+            if message.is_empty() {
+                self.error = Some(UiError::local(
+                    "invalid_input",
+                    "Reword message must not be empty",
+                    "Enter a commit message, then select Apply message & continue.",
+                ));
+                self.status_message = "Enter a reword message before continuing the rebase.".into();
+                cx.notify();
+                return;
+            }
+            Some(message)
+        } else {
+            None
+        };
+        let service = self.service.clone();
+        let (pending, failure, success) = if reword_message.is_some() {
+            (
+                "Applying the reword message and continuing...".to_owned(),
+                "Could not apply the reword message".to_owned(),
+                "Reword message applied; the rebase continued.".to_owned(),
+            )
+        } else {
+            (
+                format!("Continuing {label}..."),
+                format!("Could not continue {label}"),
+                format!("{title} completed."),
+            )
+        };
+        let operation = async move {
+            let result = match reword_message {
+                Some(message) => {
+                    service
+                        .reword_paused_commit(&repository_id, revision, &message)
+                        .await
+                }
+                None => service.continue_operation(&repository_id, revision).await,
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: true,
+            })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_keep_empty_rebase_commit(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation != Some(RepositoryOperationView::Rebase)
+            || repository.files.iter().any(|file| file.conflicted)
+            || repository.rebase_pause.as_ref().map(|pause| pause.kind)
+                != Some(RebasePauseKindView::EmptyCommit)
+        {
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let pending = "Keeping the empty rebase commit...".to_owned();
+        let failure = "Could not keep the empty rebase commit".to_owned();
+        let success = "Kept the empty commit and continued the rebase.".to_owned();
+        let operation = async move {
+            service
+                .keep_empty_rebase_commit(&repository_id, revision)
+                .await
+                .map(|repository| WriteOutcome {
+                    repository,
+                    message: success,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: true,
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
+    fn request_operation_control_confirmation(
+        &mut self,
+        pending: PendingOperationControl,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation != Some(pending.operation()) {
+            return;
+        }
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = Some(pending);
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        let label = pending.operation().label();
+        self.status_message = match pending {
+            PendingOperationControl::Abort(_) => {
+                format!("Review the confirmation before aborting the {label}.")
+            }
+            PendingOperationControl::Skip(_) => {
+                format!("Review the confirmation before skipping the current {label} step.")
+            }
+            PendingOperationControl::Quit(_) => {
+                format!("Review the confirmation before quitting the {label}.")
+            }
+        };
+        cx.notify();
+    }
+
+    fn request_abort_operation_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("abort the operation", cx) {
+            return;
+        }
+        let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
+            return;
+        };
+        self.request_operation_control_confirmation(PendingOperationControl::Abort(operation), cx);
+    }
+
+    fn request_skip_operation_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("skip the current operation step", cx) {
+            return;
+        }
+        let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
+            return;
+        };
+        if operation == RepositoryOperationView::Merge {
+            return;
+        }
+        if operation == RepositoryOperationView::Rebase
+            && self
+                .repository
+                .as_ref()
+                .and_then(|repository| repository.rebase_pause.as_ref())
+                .is_some_and(|pause| !rebase_pause_allows_skip(pause.kind))
+        {
+            return;
+        }
+        self.request_operation_control_confirmation(PendingOperationControl::Skip(operation), cx);
+    }
+
+    fn request_quit_operation_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("quit the operation", cx) {
+            return;
+        }
+        let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
+            return;
+        };
+        self.request_operation_control_confirmation(PendingOperationControl::Quit(operation), cx);
+    }
+
+    fn cancel_operation_control(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if let Some(pending) = self.pending_operation_control.take() {
+            self.status_message = format!(
+                "{} {} cancelled. The operation is still in progress.",
+                operation_title(pending.operation()),
+                pending.action_label()
+            );
+            cx.notify();
+        }
+    }
+
+    fn confirm_operation_control(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(pending) = self.pending_operation_control else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let operation_value = pending.operation();
+        if repository.operation != Some(operation_value) {
+            self.pending_operation_control = None;
+            self.status_message = "The operation state changed; review the refreshed view.".into();
+            cx.notify();
+            return;
+        }
+        let label = operation_value.label();
+        let title = operation_title(operation_value);
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let service = self.service.clone();
+        let (pending_message, failure_message, success_message) = match pending {
+            PendingOperationControl::Abort(_) => (
+                format!("Aborting {label}..."),
+                format!("Could not abort {label}"),
+                format!("{title} aborted."),
+            ),
+            PendingOperationControl::Skip(_) => (
+                format!("Skipping the current {label} step..."),
+                format!("Could not skip the current {label} step"),
+                format!("Skipped the current {label} step."),
+            ),
+            PendingOperationControl::Quit(operation) => (
+                format!("Quitting {label}..."),
+                format!("Could not quit {label}"),
+                match operation {
+                    RepositoryOperationView::Merge => {
+                        "Quit the merge. Git's merge state was cleared; the index and working tree were left unchanged.".into()
+                    }
+                    RepositoryOperationView::Rebase => {
+                        "Quit the rebase. Git's rebase state was cleared; HEAD remains where it was and the index and working tree were left unchanged.".into()
+                    }
+                    RepositoryOperationView::CherryPick => {
+                        "Quit the cherry-pick. Git's operation state was cleared; the index and working tree were left unchanged.".into()
+                    }
+                    RepositoryOperationView::Revert => {
+                        "Quit the revert. Git's operation state was cleared; the index and working tree were left unchanged.".into()
+                    }
+                },
+            ),
+        };
+        let operation = async move {
+            let result = match pending {
+                PendingOperationControl::Abort(_) => {
+                    service.abort_operation(&repository_id, revision).await
+                }
+                PendingOperationControl::Skip(_) => {
+                    service.skip_operation(&repository_id, revision).await
+                }
+                PendingOperationControl::Quit(_) => {
+                    service.quit_operation(&repository_id, revision).await
+                }
+            };
+            result.map(|repository| WriteOutcome {
+                repository,
+                message: success_message,
+                clear_commit_form: false,
+                clear_branch_name: false,
+                reset_history_selection: false,
+            })
+        };
+        self.run_write(cx, pending_message, failure_message, operation);
+    }
+
+    fn request_commit(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let message = self.message_value.read(cx).trim().to_owned();
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let has_conflicts = repository.files.iter().any(|file| file.conflicted);
+        let has_staged = repository
+            .files
+            .iter()
+            .any(|file| file.staged && !file.conflicted);
+        // The visual disabled state is not an action guard by itself. A click
+        // on a disabled-looking element must not start a command or refresh.
+        if repository.operation.is_some()
+            || has_conflicts
+            || (self.amend && repository.branch.unborn)
+            || (!self.amend && !has_staged)
+        {
+            return;
+        }
+        if message.is_empty() {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "commit message must not be empty",
+                "Write a commit message, then try again.",
+            ));
+            self.status_message = "Enter a commit message before committing.".into();
+            cx.notify();
+            return;
+        }
+        let repository_id = repository.repository_id.clone();
+        let revision = repository.revision;
+        let amend = self.amend;
+        let service = self.service.clone();
+        let operation = async move {
+            service
+                .commit_changes(&repository_id, revision, &message, amend)
+                .await
+                .map(|result| {
+                    let short_oid: String = result.commit_oid.chars().take(8).collect();
+                    WriteOutcome {
+                        repository: result.repository,
+                        message: format!("Committed {short_oid}."),
+                        clear_commit_form: true,
+                        clear_branch_name: false,
+                        reset_history_selection: false,
+                    }
+                })
+        };
+        self.run_write(
+            cx,
+            "Committing staged changes...".into(),
+            "Could not commit staged changes".into(),
+            operation,
+        );
+    }
+
+    fn run_write<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        pending: String,
+        failure: String,
+        operation: F,
+    ) where
+        F: Future<Output = Result<WriteOutcome, AppError>> + Send + 'static,
+    {
+        self.run_write_inner(cx, pending, failure, operation, false);
+    }
+
+    fn run_conflict_save_write<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        pending: String,
+        failure: String,
+        operation: F,
+    ) where
+        F: Future<Output = Result<WriteOutcome, AppError>> + Send + 'static,
+    {
+        self.run_write_inner(cx, pending, failure, operation, true);
+    }
+
+    fn run_write_inner<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        pending: String,
+        failure: String,
+        operation: F,
+        allow_conflict_draft: bool,
+    ) where
+        F: Future<Output = Result<WriteOutcome, AppError>> + Send + 'static,
+    {
+        if self.working {
+            return;
+        }
+        if !allow_conflict_draft
+            && self.block_on_unsaved_conflict_draft("run another repository write", cx)
+        {
+            return;
+        }
+        self.working = true;
+        self.writing = true;
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.pending_conflict_save = None;
+        self.error = None;
+        self.diff_error = None;
+        self.status_message = pending;
+        cx.notify();
+
+        let join = self.runtime.spawn(operation);
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(outcome) => {
+                    this.working = false;
+                    this.writing = false;
+                    this.error = None;
+                    this.reset_conflict_editor_state(cx);
+                    this.install_view(outcome.repository, cx);
+                    if outcome.reset_history_selection {
+                        this.selected_branch = None;
+                        this.history.clear();
+                    }
+                    if outcome.clear_branch_name {
+                        this.branch_name_value.update(cx, |value, cx| {
+                            value.clear();
+                            cx.notify();
+                        });
+                    }
+                    this.status_message = outcome.message;
+                    if outcome.clear_commit_form {
+                        this.message_value.update(cx, |value, cx| {
+                            value.clear();
+                            cx.notify();
+                        });
+                        this.amend = false;
+                    }
+                    this.reload_workspace(cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.writing = false;
+                    this.error = Some(error);
+                    this.status_message =
+                        format!("{failure}. Refreshing the real repository state; review it before trying again.");
+                    // Keep `working` true while the fresh snapshot is read.
+                    this.start_refresh(cx, true);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------
+    // Read-model loading. Generation counters discard stale responses.
+    // ------------------------------------------------------------------
+
+    fn install_view(&mut self, view: RepositoryView, cx: &mut Context<Self>) {
+        let same_repository = self
+            .repository
+            .as_ref()
+            .is_some_and(|repository| repository.repository_id == view.repository_id);
+        self.view_generation = self.view_generation.wrapping_add(1);
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.selected_commit = None;
+        self.selected_commit_range = None;
+        self.cherry_pick_allow_empty = false;
+        self.rebase_empty_mode = RebaseEmptyMode::Drop;
+
+        let reword_seed = if view.operation == Some(RepositoryOperationView::Rebase) {
+            view.rebase_pause.as_ref().and_then(|pause| {
+                if pause.kind != RebasePauseKindView::Reword {
+                    return None;
+                }
+                let target = pause
+                    .commit_oid
+                    .clone()
+                    .or_else(|| pause.subject.clone())
+                    .unwrap_or_else(|| "reword-pause".to_owned());
+                let message = pause
+                    .message
+                    .clone()
+                    .or_else(|| pause.subject.clone())
+                    .unwrap_or_default();
+                Some((target, message))
+            })
+        } else {
+            None
+        };
+        if let Some((target, message)) = reword_seed {
+            if self.reword_message_target.as_deref() != Some(target.as_str()) {
+                self.reword_message_target = Some(target);
+                self.reword_message_value.update(cx, |value, cx| {
+                    *value = message;
+                    cx.notify();
+                });
+            }
+        } else {
+            self.reword_message_target = None;
+            if !self.reword_message_value.read(cx).is_empty() {
+                self.reword_message_value.update(cx, |value, cx| {
+                    value.clear();
+                    cx.notify();
+                });
+            }
+        }
+
+        if !same_repository {
+            self.selected_branch = None;
+            self.selected_file = None;
+            self.diff = None;
+            self.conflict_show_combined_diff = false;
+            self.diff_staged = None;
+            self.branches.clear();
+            self.history.clear();
+        } else if let Some(path) = self.selected_file.clone() {
+            if let Some(file) = view.files.iter().find(|file| file.path == path) {
+                if !file.conflicted {
+                    self.conflict_show_combined_diff = false;
+                }
+                let keep_side = self
+                    .diff_staged
+                    .is_some_and(|staged| if staged { file.staged } else { file.unstaged });
+                if !keep_side {
+                    self.diff_staged = if file.unstaged {
+                        Some(false)
+                    } else {
+                        Some(true)
+                    };
+                }
+            } else {
+                self.selected_file = None;
+                self.conflict_show_combined_diff = false;
+                self.diff_staged = None;
+            }
+        }
+        self.diff = None;
+        self.conflict = None;
+        self.diff_error = None;
+        self.diff_loading = false;
+        self.repository = Some(view);
+    }
+
+    fn reload_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.repository.is_none() {
+            return;
+        }
+        self.load_branches(cx);
+        self.load_history(cx);
+        self.load_selected_diff(cx);
+    }
+
+    fn load_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let service = self.service.clone();
+        let generation = self.branches_generation.wrapping_add(1);
+        self.branches_generation = generation;
+        self.branches_loading = true;
+
+        let join = self
+            .runtime
+            .spawn(async move { service.list_branches(&repository_id).await });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.branches_generation != generation {
+                    return;
+                }
+                this.branches_loading = false;
+                match outcome {
+                    Ok(branches) => this.branches = branches,
+                    Err(error) => {
+                        this.branches.clear();
+                        this.error = Some(error);
+                        this.status_message = "Could not load branches.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_history(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let revision = self
+            .selected_branch
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_owned());
+        let service = self.service.clone();
+        let generation = self.history_generation.wrapping_add(1);
+        self.history_generation = generation;
+        self.history_loading = true;
+
+        let join = self.runtime.spawn(async move {
+            service
+                .get_history(&repository_id, Some(revision.as_str()), None)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.history_generation != generation {
+                    return;
+                }
+                this.history_loading = false;
+                match outcome {
+                    Ok(history) => this.history = history,
+                    Err(error) => {
+                        this.history.clear();
+                        this.error = Some(error);
+                        this.status_message = "Could not load commit history.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_selected_diff(&mut self, cx: &mut Context<Self>) {
+        self.selected_hunks.clear();
+        self.selected_lines.clear();
+        let generation = self.diff_generation.wrapping_add(1);
+        self.diff_generation = generation;
+        let Some(repository) = self.repository.as_ref() else {
+            self.diff_loading = false;
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        let Some(path) = self.selected_file.clone() else {
+            self.reset_conflict_editor_state(cx);
+            self.diff = None;
+            self.conflict = None;
+            self.diff_error = None;
+            self.diff_loading = false;
+            return;
+        };
+        let Some(file) = repository.files.iter().find(|file| file.path == path) else {
+            self.reset_conflict_editor_state(cx);
+            self.selected_file = None;
+            self.diff_staged = None;
+            self.diff = None;
+            self.conflict = None;
+            self.diff_error = None;
+            self.diff_loading = false;
+            return;
+        };
+        let conflicted = file.conflicted;
+        let staged = self.diff_staged.unwrap_or(!file.unstaged);
+        self.diff_staged = if conflicted { None } else { Some(staged) };
+        let old_path = file.original_path.clone();
+        let service = self.service.clone();
+        self.diff = None;
+        self.conflict = None;
+        self.diff_error = None;
+        self.diff_loading = true;
+
+        let join = self.runtime.spawn(async move {
+            if conflicted {
+                service
+                    .get_conflict_details(&repository_id, &path)
+                    .await
+                    .map(SelectedContent::Conflict)
+            } else {
+                service
+                    .get_file_diff(&repository_id, &path, old_path.as_deref(), staged)
+                    .await
+                    .map(SelectedContent::Diff)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_generation != generation {
+                    return;
+                }
+                this.diff_loading = false;
+                match outcome {
+                    Ok(SelectedContent::Diff(diff)) => {
+                        this.reset_conflict_editor_state(cx);
+                        this.diff = Some(diff);
+                        this.conflict = None;
+                        this.diff_error = None;
+                    }
+                    Ok(SelectedContent::Conflict(details)) => {
+                        this.diff = None;
+                        this.install_conflict_details(details, cx);
+                        this.diff_error = None;
+                    }
+                    Err(error) => {
+                        this.reset_conflict_editor_state(cx);
+                        this.diff = None;
+                        this.conflict = None;
+                        this.diff_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn short_oid(oid: &str) -> String {
+    oid.chars().take(8).collect()
+}
+
+fn first_parent_chain_from_newer_to_older(
+    history: &[CommitSummaryView],
+    newer_oid: &str,
+    older_oid: &str,
+) -> Result<Option<Vec<String>>, &'static str> {
+    let mut current = newer_oid.to_owned();
+    let mut chain = vec![current.clone()];
+    for _ in 0..=history.len() {
+        if current.as_str() == older_oid {
+            chain.reverse();
+            return Ok(Some(chain));
+        }
+        let Some(commit) = history.iter().find(|commit| commit.oid == current) else {
+            return Ok(None);
+        };
+        if commit.parent_oids.len() > 1 {
+            return Err(
+                "the selection crosses a merge commit; Cherry-pick ranges require a non-merge first-parent chain",
+            );
+        }
+        let Some(parent) = commit.parent_oids.first() else {
+            return Ok(None);
+        };
+        current = parent.clone();
+        chain.push(current.clone());
+    }
+    Ok(None)
+}
+
+fn linear_commit_chain_between(
+    history: &[CommitSummaryView],
+    first_oid: &str,
+    second_oid: &str,
+) -> Result<Option<Vec<String>>, &'static str> {
+    if first_oid == second_oid {
+        return Ok(Some(vec![first_oid.to_owned()]));
+    }
+    let forward = first_parent_chain_from_newer_to_older(history, first_oid, second_oid);
+    if let Ok(Some(chain)) = &forward {
+        return Ok(Some(chain.clone()));
+    }
+    let reverse = first_parent_chain_from_newer_to_older(history, second_oid, first_oid);
+    if let Ok(Some(chain)) = &reverse {
+        return Ok(Some(chain.clone()));
+    }
+    match (forward, reverse) {
+        (Err(message), _) | (_, Err(message)) => Err(message),
+        _ => Ok(None),
+    }
+}
+
+fn operation_title(operation: RepositoryOperationView) -> &'static str {
+    match operation {
+        RepositoryOperationView::Merge => "Merge",
+        RepositoryOperationView::Rebase => "Rebase",
+        RepositoryOperationView::CherryPick => "Cherry-pick",
+        RepositoryOperationView::Revert => "Revert",
+    }
+}
+
+fn rebase_empty_mode_name(mode: RebaseEmptyMode) -> &'static str {
+    match mode {
+        RebaseEmptyMode::Drop => "Drop",
+        RebaseEmptyMode::Keep => "Keep",
+        RebaseEmptyMode::Stop => "Stop",
+    }
+}
+
+fn rebase_empty_mode_label(mode: RebaseEmptyMode) -> &'static str {
+    match mode {
+        RebaseEmptyMode::Drop => "drop empty commits",
+        RebaseEmptyMode::Keep => "keep empty commits",
+        RebaseEmptyMode::Stop => "stop on an empty commit",
+    }
+}
+
+fn rebase_empty_mode_description(mode: RebaseEmptyMode) -> &'static str {
+    match mode {
+        RebaseEmptyMode::Drop => "Drop commits that become empty.",
+        RebaseEmptyMode::Keep => "Keep commits that become empty.",
+        RebaseEmptyMode::Stop => "Stop when a commit becomes empty so you can keep or skip it.",
+    }
+}
+
+fn rebase_empty_mode_confirmation(mode: RebaseEmptyMode) -> &'static str {
+    match mode {
+        RebaseEmptyMode::Drop => {
+            "Commits that become empty will be dropped (--empty=drop). Clean cherry-picks are reapplied first so they are dropped by this mode too."
+        }
+        RebaseEmptyMode::Keep => {
+            "Commits that become empty will be kept (--empty=keep). Clean cherry-picks are reapplied first so they are kept by this mode too."
+        }
+        RebaseEmptyMode::Stop => {
+            "Git will stop when a commit becomes empty (--empty=stop), including clean cherry-picks; the operation banner then lets you keep or skip that empty commit."
+        }
+    }
+}
+
+fn rebase_pause_allows_skip(kind: RebasePauseKindView) -> bool {
+    !matches!(
+        kind,
+        RebasePauseKindView::Edit | RebasePauseKindView::Reword | RebasePauseKindView::Break
+    )
+}
+
+fn rebase_pause_slug(kind: RebasePauseKindView) -> &'static str {
+    match kind {
+        RebasePauseKindView::Conflict => "conflict",
+        RebasePauseKindView::Edit => "edit",
+        RebasePauseKindView::Reword => "reword",
+        RebasePauseKindView::Break => "break",
+        RebasePauseKindView::EmptyCommit => "empty-commit",
+        RebasePauseKindView::Other => "other",
+    }
+}
+
+fn rebase_pause_chip(kind: RebasePauseKindView) -> Option<&'static str> {
+    match kind {
+        RebasePauseKindView::Conflict => None,
+        RebasePauseKindView::Edit => Some("Paused for edit"),
+        RebasePauseKindView::Reword => Some("Paused for reword"),
+        RebasePauseKindView::Break => Some("Paused at break"),
+        RebasePauseKindView::EmptyCommit => Some("Empty commit stopped"),
+        RebasePauseKindView::Other => None,
+    }
+}
+
+fn conflict_stage_section(
+    kind: ConflictStageViewKind,
+    stage: Option<&ConflictStageView>,
+) -> AnyElement {
+    let (slug, heading) = match kind {
+        ConflictStageViewKind::Base => ("base", "BASE (stage 1) - common ancestor"),
+        ConflictStageViewKind::Ours => ("ours", "OURS (stage 2) - current side"),
+        ConflictStageViewKind::Theirs => ("theirs", "THEIRS (stage 3) - incoming side"),
+    };
+    let section = div()
+        .id(format!("conflict-stage-{slug}"))
+        .debug_selector(move || format!("conflict-stage-{slug}"))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(ACCENT))
+                .child(heading),
+        );
+
+    let Some(stage) = stage else {
+        return section
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("Not present in the index for this path."),
+            )
+            .into_any_element();
+    };
+
+    let body: AnyElement = if stage.is_binary {
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child("Binary content is not displayed.")
+            .into_any_element()
+    } else if let Some(text) = stage.text.as_deref() {
+        if text.is_empty() {
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .child("(empty file)")
+                .into_any_element()
+        } else {
+            let lines: Vec<AnyElement> = text
+                .lines()
+                .map(|line| {
+                    div()
+                        .whitespace_nowrap()
+                        .font_family("Consolas")
+                        .text_size(px(12.))
+                        .text_color(rgb(0xc9d1d9))
+                        .child(if line.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            line.to_owned()
+                        })
+                        .into_any_element()
+                })
+                .collect();
+            div().flex().flex_col().children(lines).into_any_element()
+        }
+    } else {
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child("Text is not valid UTF-8 and is not displayed.")
+            .into_any_element()
+    };
+
+    section.child(body).into_any_element()
+}
+
+fn combined_diff_line_colors(prefix: &str) -> (u32, u32) {
+    if prefix.starts_with('\\') {
+        return (MUTED, PANEL);
+    }
+    let has_addition = prefix.contains('+');
+    let has_deletion = prefix.contains('-');
+    if has_addition && has_deletion {
+        (0xd2a8ff, 0x2d2438)
+    } else if has_addition {
+        (0xaff5b4, 0x102b1c)
+    } else if has_deletion {
+        (0xffdcd7, 0x37171c)
+    } else {
+        (0xc9d1d9, PANEL)
+    }
+}
+
+fn change_kind_label(kind: &FileChangeKindView) -> &'static str {
+    match kind {
+        FileChangeKindView::Added => "added",
+        FileChangeKindView::Modified => "modified",
+        FileChangeKindView::Deleted => "deleted",
+        FileChangeKindView::Renamed => "renamed",
+        FileChangeKindView::Copied => "copied",
+        FileChangeKindView::TypeChanged => "type changed",
+        FileChangeKindView::Untracked => "untracked",
+        FileChangeKindView::Conflicted => "conflicted",
+        FileChangeKindView::Unknown => "unknown",
+    }
+}
+
+fn change_kind_color(kind: &FileChangeKindView) -> u32 {
+    match kind {
+        FileChangeKindView::Added | FileChangeKindView::Untracked => GREEN,
+        FileChangeKindView::Deleted | FileChangeKindView::Conflicted => RED,
+        FileChangeKindView::Renamed | FileChangeKindView::Copied => 0xbc8cff,
+        FileChangeKindView::Modified | FileChangeKindView::TypeChanged => ACCENT,
+        FileChangeKindView::Unknown => MUTED,
+    }
+}
+
+fn commit_hint(staged: usize, conflicts: usize, amend: bool, unborn: bool) -> String {
+    if conflicts > 0 {
+        format!("{conflicts} conflicted file(s) must be resolved before committing.")
+    } else if amend && unborn {
+        "The first commit cannot be amended.".into()
+    } else if amend {
+        if staged > 0 {
+            format!("{staged} staged file(s); this will replace the last commit.")
+        } else {
+            "Rewriting the last commit message.".into()
+        }
+    } else if staged > 0 {
+        format!("{staged} staged file(s) ready to commit.")
+    } else {
+        "Stage files before committing.".into()
+    }
+}
+
+fn diff_mode_button(
+    label: &'static str,
+    side: bool,
+    active: bool,
+    enabled: bool,
+    cx: &mut Context<DesktopApp>,
+) -> AnyElement {
+    div()
+        .id(("diff-mode", if side { 1usize } else { 0usize }))
+        .debug_selector(move || format!("diff-mode-{}", if side { "staged" } else { "unstaged" }))
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if active { ACCENT } else { BORDER }))
+        .bg(rgb(if active { ACCENT_DARK } else { PANEL_ALT }))
+        .text_size(px(11.))
+        .text_color(rgb(if active { 0xffffff } else { MUTED }))
+        .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(side, cx)))
+        .child(label)
+        .into_any_element()
+}
+
+fn conflict_mode_button(
+    label: &'static str,
+    combined: bool,
+    active: bool,
+    enabled: bool,
+    cx: &mut Context<DesktopApp>,
+) -> AnyElement {
+    div()
+        .id(("conflict-mode", if combined { 1usize } else { 0usize }))
+        .debug_selector(move || {
+            format!(
+                "conflict-mode-{}",
+                if combined { "combined" } else { "stages" }
+            )
+        })
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if active { ACCENT } else { BORDER }))
+        .bg(rgb(if active { ACCENT_DARK } else { PANEL_ALT }))
+        .text_size(px(11.))
+        .text_color(rgb(if active { 0xffffff } else { MUTED }))
+        .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_conflict_view_mode(combined, cx)))
+        .child(label)
+        .into_any_element()
+}
+
+fn take_conflict_side_button(
+    label: &'static str,
+    stage: ConflictStageViewKind,
+    path: String,
+    enabled: bool,
+    cx: &mut Context<DesktopApp>,
+) -> AnyElement {
+    let slug = stage.label();
+    div()
+        .id(format!("take-{slug}-button"))
+        .debug_selector(move || format!("take-{slug}-button"))
+        .flex_none()
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(0x7a5a2f))
+        .bg(rgb(0x2a2214))
+        .text_size(px(11.))
+        .text_color(rgb(if enabled { AMBER } else { MUTED }))
+        .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.request_take_conflict_side_confirmation(path.clone(), stage, cx)
+        }))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_conflict_editor_unavailable(details: &ConflictDetailsView) -> AnyElement {
+    let message = if details.worktree_present && details.worktree_is_binary {
+        "The working-tree conflict file is binary. The in-app text editor is unavailable; use Stages to inspect the conflict or resolve it with an external tool."
+    } else {
+        "The working-tree conflict file is not valid UTF-8. The in-app text editor is unavailable; use Stages to inspect the conflict or resolve it with an external tool."
+    };
+    div()
+        .id("conflict-editor-unavailable")
+        .debug_selector(|| "conflict-editor-unavailable".into())
+        .p_3()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(PANEL_ALT))
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .whitespace_normal()
+        .child(message)
+        .into_any_element()
+}
+
+fn panel_style() -> gpui::Div {
+    div()
+        .bg(rgb(PANEL))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded(px(10.))
+        .overflow_hidden()
+}
+
+fn muted_label(label: &'static str) -> gpui::Div {
+    div()
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+impl DesktopApp {
+    // ------------------------------------------------------------------
+    // GPUI rendering.
+    // ------------------------------------------------------------------
+
+    fn render_top_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let path_editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.path_value.clone(),
+                true,
+                "Path to a local Git repository",
+                window,
+                cx,
+            )
+        });
+        let path_focus = path_editor.read(cx).focus_handle.clone();
+        let path_focused = path_focus.is_focused(window);
+        let path_input = div()
+            .id("repository-path-input")
+            .debug_selector(|| "repository-path-input".into())
+            .key_context("TextInput")
+            .track_focus(&path_focus)
+            .map(standard_actions(path_editor.clone()))
+            .on_action(cx.listener(|this, _: &Enter, _, cx| this.open_repository(cx)))
+            .flex_1()
+            .min_w(px(140.))
+            .h(px(36.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if path_focused { ACCENT } else { BORDER }))
+            .bg(rgb(INPUT_BG))
+            .cursor(CursorStyle::IBeam)
+            .line_height(px(20.))
+            .text_size(px(13.))
+            .text_color(rgb(TEXT))
+            .child(path_editor.cached(StyleRefinement::default().size_full()));
+
+        let open_enabled = !self.working;
+        let open_button = div()
+            .id("open-repository")
+            .debug_selector(|| "open-repository".into())
+            .flex_none()
+            .h(px(36.))
+            .px_4()
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .bg(rgb(if open_enabled { ACCENT_DARK } else { 0x1b2a3f }))
+            .text_color(rgb(if open_enabled { 0xffffff } else { MUTED }))
+            .when(open_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.open_repository(cx)))
+            .child("Open");
+
+        let refresh_enabled = !self.working && self.repository.is_some();
+        let refresh_button = div()
+            .id("refresh-repository")
+            .debug_selector(|| "refresh-repository".into())
+            .flex_none()
+            .h(px(36.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .text_color(rgb(if refresh_enabled { TEXT } else { MUTED }))
+            .when(refresh_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_repository(cx)))
+            .child("Refresh");
+
+        div()
+            .flex_none()
+            .h(px(62.))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(0x0b1118))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(34.))
+                            .rounded(px(9.))
+                            .bg(rgb(ACCENT_DARK))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("DR"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Desktop Rust"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(MUTED))
+                                    .child("NATIVE GIT WORKSPACE"),
+                            ),
+                    ),
+            )
+            .child(div().flex_none().w(px(1.)).h(px(28.)).bg(rgb(BORDER)))
+            .child(muted_label("REPOSITORY"))
+            .child(path_input)
+            .child(open_button)
+            .child(refresh_button)
+            .into_any_element()
+    }
+
+    fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = self.repository.as_ref() else {
+            return self.render_welcome();
+        };
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .gap_3()
+            .p_3()
+            .child(self.render_sidebar(view, window, cx))
+            .child(self.render_center(view, cx))
+            .child(self.render_right(view, window, cx))
+            .into_any_element()
+    }
+
+    fn render_welcome(&self) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                panel_style()
+                    .w(px(660.))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("A native Git workspace"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child("Enter a local repository path in the bar above and press Open. The history, branches, diffs, and write operations are provided by the Rust application layer and the system Git CLI."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.feature_tag("Status & changes"))
+                            .child(self.feature_tag("Branches & history"))
+                            .child(self.feature_tag("Staged / unstaged diff"))
+                            .child(self.feature_tag("Stage, unstage & commit")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("No WebView, browser runtime, or Node toolchain is involved."),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn feature_tag(&self, label: &'static str) -> AnyElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(999.))
+            .bg(rgb(PANEL_ALT))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(11.))
+            .text_color(rgb(ACCENT))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_sidebar(
+        &self,
+        view: &RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let branch = &view.branch;
+        let branch_name = if branch.detached {
+            "Detached HEAD".to_owned()
+        } else if branch.unborn {
+            format!(
+                "{} (no commits yet)",
+                branch.head.as_deref().unwrap_or("unborn")
+            )
+        } else {
+            branch
+                .head
+                .clone()
+                .unwrap_or_else(|| "Unknown branch".into())
+        };
+
+        let mut meta_lines: Vec<String> = Vec::new();
+        if let Some(oid) = &branch.oid {
+            meta_lines.push(format!("HEAD {}", short_oid(oid)));
+        }
+        if let Some(upstream) = &branch.upstream {
+            meta_lines.push(format!("Tracking {upstream}"));
+        }
+        if let Some(counts) = &branch.ahead_behind {
+            meta_lines.push(format!("{} ahead · {} behind", counts.ahead, counts.behind));
+        }
+        let staged = view
+            .files
+            .iter()
+            .filter(|file| file.staged && !file.conflicted)
+            .count();
+        let unstaged = view
+            .files
+            .iter()
+            .filter(|file| file.unstaged && !file.conflicted)
+            .count();
+        let conflicts = view.files.iter().filter(|file| file.conflicted).count();
+
+        let mut summary = panel_style()
+            .flex_none()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(muted_label("CURRENT BRANCH"))
+            .child(
+                div()
+                    .text_size(px(19.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .whitespace_normal()
+                    .child(branch_name),
+            );
+        for line in meta_lines {
+            summary = summary.child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(line));
+        }
+        summary = summary
+            .child(
+                div()
+                    .mt_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x79c0ff))
+                    .whitespace_normal()
+                    .child(view.root_path.clone()),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.count_chip("staged", staged, GREEN))
+                    .child(self.count_chip("unstaged", unstaged, ACCENT))
+                    .child(self.count_chip("conflict", conflicts, AMBER)),
+            );
+
+        let branch_editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.branch_name_value.clone(),
+                true,
+                "New branch name",
+                window,
+                cx,
+            )
+        });
+        let branch_focus = branch_editor.read(cx).focus_handle.clone();
+        let branch_focused = branch_focus.is_focused(window);
+        let create_enabled = !self.working && !view.branch.unborn && view.operation.is_none();
+        let branch_input = div()
+            .id("branch-name-input")
+            .debug_selector(|| "branch-name-input".into())
+            .key_context("TextInput")
+            .track_focus(&branch_focus)
+            .map(standard_actions(branch_editor.clone()))
+            .on_action(cx.listener(|this, _: &Enter, _, cx| this.request_create_branch(cx)))
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(30.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if branch_focused { ACCENT } else { BORDER }))
+            .bg(rgb(INPUT_BG))
+            .cursor(CursorStyle::IBeam)
+            .line_height(px(18.))
+            .text_size(px(12.))
+            .text_color(rgb(TEXT))
+            .child(branch_editor.cached(StyleRefinement::default().size_full()));
+        let create_branch_button = div()
+            .id("create-branch-button")
+            .debug_selector(|| "create-branch-button".into())
+            .flex_none()
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(rgb(if create_enabled {
+                ACCENT_DARK
+            } else {
+                0x1b2a3f
+            }))
+            .text_size(px(11.))
+            .text_color(rgb(if create_enabled { 0xffffff } else { MUTED }))
+            .when(create_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.request_create_branch(cx)))
+            .child("Create");
+        let create_branch_row = div()
+            .flex_none()
+            .px_3()
+            .py_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(branch_input)
+                    .child(create_branch_button),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child(if view.operation.is_some() {
+                        "Finish or abort the current operation before adding a branch."
+                    } else if view.branch.unborn {
+                        "Create the first commit before adding a branch."
+                    } else {
+                        "Creates a local branch at HEAD and switches to it."
+                    }),
+            );
+
+        let mut branch_rows: Vec<AnyElement> = Vec::new();
+        for (index, branch) in self.branches.iter().enumerate() {
+            let active = match &self.selected_branch {
+                Some(selected) => selected == &branch.full_name,
+                None => branch.is_head,
+            };
+            let is_remote = branch.kind == ghd_contracts::BranchKindView::Remote;
+            let full_name = branch.full_name.clone();
+            let upstream = branch
+                .upstream
+                .clone()
+                .unwrap_or_else(|| branch.full_name.clone());
+            let mut row = div()
+                .id(("branch-row", index))
+                .debug_selector(|| format!("branch-row-{index}"))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(7.))
+                .cursor(CursorStyle::PointingHand)
+                .when(active, |element| {
+                    element
+                        .bg(rgb(0x1b2d45))
+                        .border_1()
+                        .border_color(rgb(0x2f5a88))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_branch(full_name.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_color(rgb(if active { TEXT } else { 0xc9d1d9 }))
+                                .child(branch.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(MUTED))
+                                .whitespace_nowrap()
+                                .child(upstream),
+                        ),
+                );
+            if branch.is_head {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(rgb(GREEN))
+                        .child("HEAD"),
+                );
+            } else if is_remote {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(rgb(0xbc8cff))
+                        .child("REMOTE"),
+                );
+            }
+            let selected_for_actions =
+                self.selected_branch.as_deref() == Some(branch.full_name.as_str());
+            if selected_for_actions && !is_remote && !branch.is_head && view.operation.is_none() {
+                let actions_enabled = !self.working;
+                let checkout_full_name = branch.full_name.clone();
+                let merge_full_name = branch.full_name.clone();
+                let delete_full_name = branch.full_name.clone();
+                row = row
+                    .child(
+                        div()
+                            .id("checkout-branch")
+                            .debug_selector(|| "checkout-branch".into())
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(10.))
+                            .text_color(rgb(if actions_enabled { ACCENT } else { MUTED }))
+                            .when(actions_enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_switch_branch(checkout_full_name.clone(), cx);
+                            }))
+                            .child("Checkout"),
+                    )
+                    .child(
+                        div()
+                            .id("merge-branch")
+                            .debug_selector(|| "merge-branch".into())
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(10.))
+                            .text_color(rgb(if actions_enabled { ACCENT } else { MUTED }))
+                            .when(actions_enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_merge_branch(merge_full_name.clone(), cx);
+                            }))
+                            .child("Merge"),
+                    )
+                    .child(
+                        div()
+                            .id("delete-branch")
+                            .debug_selector(|| "delete-branch".into())
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(0x5b2a2f))
+                            .bg(rgb(0x21151a))
+                            .text_size(px(10.))
+                            .text_color(rgb(if actions_enabled { RED } else { MUTED }))
+                            .when(actions_enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_delete_branch_confirmation(
+                                    delete_full_name.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child("Delete"),
+                    );
+            }
+            branch_rows.push(row.into_any_element());
+        }
+
+        let branch_body: AnyElement = if branch_rows.is_empty() {
+            div()
+                .px_3()
+                .py_3()
+                .text_color(rgb(MUTED))
+                .child(if self.branches_loading {
+                    "Reading refs..."
+                } else {
+                    "No branches yet."
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("branches-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(branch_rows)
+                .into_any_element()
+        };
+
+        let mut branches_panel = panel_style()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(muted_label("BRANCHES"))
+                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                        if self.branches_loading {
+                            "loading...".to_owned()
+                        } else {
+                            format!("{} refs", self.branches.len())
+                        },
+                    )),
+            )
+            .child(create_branch_row);
+        if let Some(full_name) = self.pending_delete_branch.clone() {
+            branches_panel =
+                branches_panel.child(self.render_branch_delete_confirmation(&full_name, cx));
+        }
+        if self.pending_delete_branch.is_none()
+            && self.pending_operation_start.is_none()
+            && view.operation.is_none()
+            && let Some(target) = self.selected_branch.as_deref().and_then(|full_name| {
+                self.branches
+                    .iter()
+                    .find(|branch| branch.full_name == full_name)
+            })
+            && target.kind == ghd_contracts::BranchKindView::Local
+            && !target.is_head
+        {
+            branches_panel =
+                branches_panel.child(self.render_rebase_branch_action(view, target, cx));
+        }
+        let branches_panel = branches_panel.child(branch_body);
+
+        div()
+            .w(px(276.))
+            .flex_none()
+            .h_full()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(summary)
+            .child(branches_panel)
+            .into_any_element()
+    }
+
+    fn render_rebase_branch_action(
+        &self,
+        view: &RepositoryView,
+        target: &BranchRefView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let enabled = !self.working && !view.branch.unborn && !view.branch.detached;
+        let hint = if view.branch.unborn {
+            "Create a first commit before rebasing.".to_owned()
+        } else if view.branch.detached {
+            "Check out a branch before rebasing onto another branch.".to_owned()
+        } else {
+            format!(
+                "Rebase {} onto {}. Rewrites history; conflicts can be resumed from the operation banner.",
+                view.branch.head.as_deref().unwrap_or("HEAD"),
+                target.name
+            )
+        };
+        let full_name = target.full_name.clone();
+        let selected_mode = self.rebase_empty_mode;
+        let mut mode_buttons: Vec<AnyElement> = Vec::new();
+        for mode in [
+            RebaseEmptyMode::Drop,
+            RebaseEmptyMode::Keep,
+            RebaseEmptyMode::Stop,
+        ] {
+            let selected = mode == selected_mode;
+            let slug = match mode {
+                RebaseEmptyMode::Drop => "drop",
+                RebaseEmptyMode::Keep => "keep",
+                RebaseEmptyMode::Stop => "stop",
+            };
+            let id = format!("rebase-empty-mode-{slug}");
+            let debug = id.clone();
+            mode_buttons.push(
+                div()
+                    .id(id)
+                    .debug_selector(move || debug.clone())
+                    .flex_1()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(if selected { ACCENT_DARK } else { BORDER }))
+                    .bg(rgb(if selected { 0x1c375f } else { PANEL }))
+                    .text_size(px(10.))
+                    .text_color(rgb(if selected { 0xffffff } else { MUTED }))
+                    .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.set_rebase_empty_mode(mode, cx)),
+                    )
+                    .child(rebase_empty_mode_name(mode))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("rebase-branch-action")
+            .debug_selector(|| "rebase-branch-action".into())
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .child("When a replayed commit becomes empty:"),
+                    )
+                    .child(div().flex().gap_1().children(mode_buttons))
+                    .child(
+                        div()
+                            .id("rebase-empty-mode-description")
+                            .debug_selector(|| "rebase-empty-mode-description".into())
+                            .text_size(px(10.))
+                            .text_color(rgb(0xc9d1d9))
+                            .whitespace_normal()
+                            .child(rebase_empty_mode_description(selected_mode)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(MUTED))
+                            .whitespace_normal()
+                            .child("Clean cherry-picks are reapplied so this choice also covers commits already upstream (--reapply-cherry-picks)."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rebase-branch-button")
+                    .debug_selector(|| "rebase-branch-button".into())
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                    .text_size(px(11.))
+                    .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                    .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_rebase_branch_confirmation(full_name.clone(), cx)
+                    }))
+                    .child("Rebase onto"),
+            )
+            .into_any_element()
+    }
+
+    fn render_branch_delete_confirmation(
+        &self,
+        full_name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let display_name = full_name.strip_prefix("refs/heads/").unwrap_or(full_name);
+        let enabled = !self.working;
+        div()
+            .id("branch-delete-confirmation")
+            .debug_selector(|| "branch-delete-confirmation".into())
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(0x7a3036))
+            .bg(rgb(0x2a1518))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(format!("Delete local branch {display_name}?")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child("Safe delete removes it only when it is fully merged; Git refuses unmerged or checked-out branches. This cannot be undone."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-delete-branch")
+                            .debug_selector(|| "cancel-delete-branch".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_delete_branch(cx)))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-delete-branch")
+                            .debug_selector(|| "confirm-delete-branch".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(0x8b2c2c))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_branch(cx)))
+                            .child("Delete branch"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn count_chip(&self, label: &'static str, count: usize, color: u32) -> AnyElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(999.))
+            .bg(rgb(PANEL_ALT))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(10.))
+            .text_color(rgb(if count > 0 { color } else { MUTED }))
+            .child(format!("{count} {label}"))
+            .into_any_element()
+    }
+
+    fn render_center(&self, view: &RepositoryView, cx: &mut Context<Self>) -> AnyElement {
+        let mut file_rows: Vec<AnyElement> = Vec::new();
+        for (index, file) in view.files.iter().enumerate() {
+            file_rows.push(self.render_file_row(index, file, cx));
+        }
+
+        let changes_body: AnyElement = if file_rows.is_empty() {
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(GREEN))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Working tree is clean"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("There are no staged, unstaged, or conflicted files."),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("changes-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(file_rows)
+                .into_any_element()
+        };
+
+        let mut changes_panel = panel_style()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(muted_label("CHANGES"))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(MUTED))
+                                    .child("File-level staging"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "{} {}",
+                                view.files.len(),
+                                if view.files.len() == 1 {
+                                    "file"
+                                } else {
+                                    "files"
+                                }
+                            )),
+                    ),
+            );
+        if let Some(path) = self.pending_discard.clone() {
+            changes_panel = changes_panel.child(self.render_discard_confirmation(&path, view, cx));
+        }
+        let changes_panel = changes_panel.child(changes_body);
+
+        let selected_commit_oid = self.selected_commit.clone();
+        let selected_commit_range = self.selected_commit_range.as_ref();
+        let mut commit_rows: Vec<AnyElement> = Vec::new();
+        for (index, commit) in self.history.iter().enumerate() {
+            let short = short_oid(&commit.oid);
+            let is_selected = selected_commit_oid.as_deref() == Some(commit.oid.as_str());
+            let in_cherry_pick_range = selected_commit_range
+                .is_some_and(|range| range.iter().any(|oid| oid == &commit.oid));
+            let clicked_oid = commit.oid.clone();
+            let subject = if commit.subject.is_empty() {
+                "(no subject)".to_owned()
+            } else {
+                commit.subject.clone()
+            };
+            commit_rows.push(
+                div()
+                    .id(("commit-row", index))
+                    .debug_selector(|| format!("commit-row-{index}"))
+                    .w_full()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .cursor(CursorStyle::PointingHand)
+                    .when(is_selected || in_cherry_pick_range, |element| {
+                        element.bg(rgb(0x1c2c43))
+                    })
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.modifiers().shift {
+                            this.extend_commit_selection(clicked_oid.clone(), cx);
+                        } else {
+                            this.select_commit(clicked_oid.clone(), cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_color(rgb(0xdbe6f1))
+                            .whitespace_normal()
+                            .child(subject),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .whitespace_nowrap()
+                            .child(format!(
+                                "{short} · {} · {}",
+                                commit.author_name, commit.authored_at
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let history_body: AnyElement = if commit_rows.is_empty() {
+            div()
+                .p_4()
+                .text_color(rgb(MUTED))
+                .child(if self.history_loading {
+                    "Reading commits..."
+                } else {
+                    "No commits to show."
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("history-scroll")
+                .debug_selector(|| "history-scroll".into())
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(commit_rows)
+                .into_any_element()
+        };
+
+        let selected_commit = self
+            .selected_commit
+            .as_deref()
+            .and_then(|oid| self.history.iter().find(|commit| commit.oid == oid));
+        let selected_commit_actions =
+            selected_commit.map(|commit| self.render_selected_commit_actions(view, commit, cx));
+
+        let history_label = match &self.selected_branch {
+            Some(branch) => branch.clone(),
+            None => "HEAD".to_owned(),
+        };
+        let history_panel = panel_style()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(muted_label("HISTORY"))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(MUTED))
+                                    .child(history_label),
+                            ),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                        if self.history_loading {
+                            "loading...".to_owned()
+                        } else {
+                            format!("{} commits", self.history.len())
+                        },
+                    )),
+            )
+            .when_some(selected_commit_actions, |element, actions| {
+                element.child(actions)
+            })
+            .child(history_body);
+
+        div()
+            .w(px(390.))
+            .flex_none()
+            .h_full()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(changes_panel)
+            .child(history_panel)
+            .into_any_element()
+    }
+
+    fn render_selected_commit_actions(
+        &self,
+        view: &RepositoryView,
+        commit: &CommitSummaryView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let short = short_oid(&commit.oid);
+        let is_merge = commit.parent_oids.len() > 1;
+        let active_range = self
+            .selected_commit_range
+            .as_ref()
+            .filter(|range| range.len() >= 2);
+        let range_count = active_range.map(Vec::len);
+        let has_branch = !view.branch.unborn && !view.branch.detached;
+        let enabled = !self.working && view.operation.is_none() && has_branch && !is_merge;
+        let hint = if is_merge {
+            "Merge commits need a mainline parent; cherry-pick/revert is not supported for this commit."
+                .to_owned()
+        } else if view.operation.is_some() {
+            "Finish or abort the current operation before starting another one.".to_owned()
+        } else if view.branch.unborn {
+            "Create a first commit before cherry-picking or reverting.".to_owned()
+        } else if view.branch.detached {
+            "Check out a branch before cherry-picking or reverting.".to_owned()
+        } else if let Some(count) = range_count {
+            format!(
+                "{count} commits selected for Cherry-pick, oldest to newest. Git applies them in order onto {}. Shift-click another commit to move the endpoint, or click a row normally to clear the range. Revert requires a single selection.",
+                view.branch.head.as_deref().unwrap_or("HEAD")
+            )
+        } else {
+            format!(
+                "Selected {short}. Actions target current branch {}. Shift-click another commit to select a contiguous non-merge first-parent range for Cherry-pick. Select this row again to clear.",
+                view.branch.head.as_deref().unwrap_or("HEAD")
+            )
+        };
+        let cherry_pick_label = range_count
+            .map(|count| format!("Cherry-pick range ({count})"))
+            .unwrap_or_else(|| "Cherry-pick".to_owned());
+        let cherry_oid = commit.oid.clone();
+        let revert_oid = commit.oid.clone();
+        let mut panel = div()
+            .id("commit-actions")
+            .debug_selector(|| "commit-actions".into())
+            .flex_none()
+            .mx_3()
+            .mt_3()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(if enabled { 0xc9d1d9 } else { MUTED }))
+                    .whitespace_normal()
+                    .child(hint),
+            );
+        if let Some(range) = active_range {
+            let oldest = short_oid(&range[0]);
+            let newest = short_oid(&range[range.len() - 1]);
+            panel = panel.child(
+                div()
+                    .id("cherry-pick-range-info")
+                    .debug_selector(|| "cherry-pick-range-info".into())
+                    .text_size(px(11.))
+                    .text_color(rgb(ACCENT))
+                    .whitespace_normal()
+                    .child(format!(
+                        "CHERRY-PICK RANGE: {} commits, oldest first: {oldest} → {newest}.",
+                        range.len()
+                    )),
+            );
+        }
+        let mut buttons = div().flex().items_center().gap_2().child(
+            div()
+                .id("cherry-pick-commit-button")
+                .debug_selector(|| "cherry-pick-commit-button".into())
+                .flex_none()
+                .px_3()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                .text_size(px(11.))
+                .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.request_cherry_pick_commit_confirmation(cherry_oid.clone(), cx)
+                }))
+                .child(cherry_pick_label),
+        );
+        if range_count.is_none() {
+            buttons = buttons.child(
+                div()
+                    .id("revert-commit-button")
+                    .debug_selector(|| "revert-commit-button".into())
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x7a3036))
+                    .bg(rgb(0x21151a))
+                    .text_size(px(11.))
+                    .text_color(rgb(if enabled { RED } else { MUTED }))
+                    .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_revert_commit_confirmation(revert_oid.clone(), cx)
+                    }))
+                    .child("Revert"),
+            );
+        }
+        panel = panel
+            .child(buttons)
+            .child(
+                div()
+                    .id("cherry-pick-allow-empty-toggle")
+                    .debug_selector(|| "cherry-pick-allow-empty-toggle".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_cherry_pick_allow_empty(cx)
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(15.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(if self.cherry_pick_allow_empty {
+                                ACCENT
+                            } else {
+                                BORDER
+                            }))
+                            .bg(rgb(if self.cherry_pick_allow_empty {
+                                ACCENT_DARK
+                            } else {
+                                INPUT_BG
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .child(if self.cherry_pick_allow_empty { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                            .whitespace_normal()
+                            .child(
+                                "Cherry-pick only: preserve initially empty commits (--allow-empty)",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("Git's --allow-empty keeps commits that were already empty. A commit that becomes empty after conflict resolution still needs Skip or Git CLI."),
+            );
+        panel.into_any_element()
+    }
+
+    fn render_file_row(
+        &self,
+        index: usize,
+        file: &FileChangeView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.selected_file.as_deref() == Some(file.path.as_str());
+        let kind = change_kind_label(&file.kind);
+        let mut tags = vec![kind];
+        if file.conflicted {
+            tags.push("conflict");
+        } else {
+            if file.staged {
+                tags.push("staged");
+            }
+            if file.unstaged {
+                tags.push("unstaged");
+            }
+        }
+        let detail = tags.join(" · ");
+        let dot_color = change_kind_color(&file.kind);
+        let path_label = file.path.clone();
+        let selected_for_click = file.path.clone();
+
+        let mut row = div()
+            .id(("file-row", index))
+            .debug_selector(|| format!("file-row-{index}"))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .rounded(px(7.))
+            .when(selected, |element| element.bg(rgb(0x1c2c43)))
+            .child(
+                div()
+                    .id(("file-select", index))
+                    .debug_selector(|| format!("file-select-{index}"))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor(CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_file(selected_for_click.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(if selected { 0xffffff } else { TEXT }))
+                                        .child(path_label),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(if file.conflicted { AMBER } else { MUTED }))
+                            .child(detail),
+                    ),
+            );
+
+        let action_color = if self.working { MUTED } else { ACCENT };
+        if !file.conflicted {
+            if file.unstaged {
+                let path = file.path.clone();
+                row = row.child(
+                    div()
+                        .id(("stage-button", index))
+                        .debug_selector(|| format!("stage-button-{index}"))
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL_ALT))
+                        .text_size(px(11.))
+                        .text_color(rgb(action_color))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_stage(path.clone(), cx);
+                        }))
+                        .child("Stage"),
+                );
+            }
+            if file.staged {
+                let path = file.path.clone();
+                row = row.child(
+                    div()
+                        .id(("unstage-button", index))
+                        .debug_selector(|| format!("unstage-button-{index}"))
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL_ALT))
+                        .text_size(px(11.))
+                        .text_color(rgb(action_color))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_unstage(path.clone(), cx);
+                        }))
+                        .child("Unstage"),
+                );
+            }
+            if file.unstaged && file.original_path.is_none() {
+                let path = file.path.clone();
+                row = row.child(
+                    div()
+                        .id(("discard-button", index))
+                        .debug_selector(|| format!("discard-button-{index}"))
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x5b2a2f))
+                        .bg(rgb(0x21151a))
+                        .text_size(px(11.))
+                        .text_color(rgb(if self.working { MUTED } else { RED }))
+                        .cursor(CursorStyle::PointingHand)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_discard_confirmation(path.clone(), cx);
+                        }))
+                        .child("Discard"),
+                );
+            }
+        } else {
+            let path = file.path.clone();
+            row = row.child(
+                div()
+                    .id(("resolve-button", index))
+                    .debug_selector(|| format!("resolve-button-{index}"))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x7a5a2f))
+                    .bg(rgb(0x2a2214))
+                    .text_size(px(11.))
+                    .text_color(rgb(if self.working { MUTED } else { AMBER }))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_mark_conflict_resolved(path.clone(), cx);
+                    }))
+                    .child("Mark resolved"),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_discard_confirmation(
+        &self,
+        path: &str,
+        view: &RepositoryView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let untracked = view
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .is_some_and(|file| file.kind == FileChangeKindView::Untracked);
+        let detail = if untracked {
+            "This untracked file will be permanently deleted."
+        } else {
+            "The worktree will be restored from the staged index. Staged content is kept."
+        };
+        let confirm_label = if untracked {
+            "Delete untracked file"
+        } else {
+            "Discard unstaged changes"
+        };
+
+        div()
+            .id("discard-confirmation")
+            .debug_selector(|| "discard-confirmation".into())
+            .flex_none()
+            .mx_3()
+            .mt_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(0x7a3036))
+            .bg(rgb(0x2a1518))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(format!("Discard unstaged changes to {path}?")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(format!("{detail} This cannot be undone.")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-discard")
+                            .debug_selector(|| "cancel-discard".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx)))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-discard")
+                            .debug_selector(|| "confirm-discard".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(0x8b2c2c))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx)))
+                            .child(confirm_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_right(
+        &self,
+        view: &RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.render_diff_panel(view, window, cx))
+            .child(self.render_commit_panel(window, cx))
+            .into_any_element()
+    }
+
+    fn render_diff_panel(
+        &self,
+        view: &RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected_file = self
+            .selected_file
+            .as_deref()
+            .and_then(|path| view.files.iter().find(|file| file.path == path));
+
+        let selected_conflict = selected_file.is_some_and(|file| file.conflicted);
+        let conflict_summary = self.conflict.as_ref().map(|details| {
+            if self.conflict_show_combined_diff {
+                "combined diff".to_owned()
+            } else {
+                format!("{} index stages", details.stages.len())
+            }
+        });
+        let mut header_left = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w(px(0.))
+            .child(muted_label(if selected_conflict {
+                "CONFLICT"
+            } else {
+                "DIFF"
+            }));
+        if let Some(file) = selected_file {
+            header_left = header_left
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().min_w(px(0.)).overflow_hidden().child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(file.path.clone()),
+                            ),
+                        )
+                        .when_some(self.diff.as_ref(), |element, diff| {
+                            element
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(GREEN))
+                                        .child(format!("+{}", diff.added_lines)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(RED))
+                                        .child(format!("-{}", diff.removed_lines)),
+                                )
+                        }),
+                )
+                .when_some(conflict_summary, |element, summary| {
+                    element.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(AMBER))
+                            .child(summary),
+                    )
+                });
+        } else {
+            header_left =
+                header_left.child(div().text_color(rgb(MUTED)).child("Select a changed file"));
+        }
+
+        let mut mode_buttons: Vec<AnyElement> = Vec::new();
+        if let Some(file) = selected_file {
+            if file.unstaged {
+                mode_buttons.push(diff_mode_button(
+                    "Unstaged",
+                    false,
+                    self.diff_staged == Some(false),
+                    !self.working,
+                    cx,
+                ));
+            }
+            if file.staged {
+                mode_buttons.push(diff_mode_button(
+                    "Staged",
+                    true,
+                    self.diff_staged == Some(true),
+                    !self.working,
+                    cx,
+                ));
+            }
+        }
+        if selected_conflict {
+            mode_buttons.push(conflict_mode_button(
+                "Stages",
+                false,
+                !self.conflict_show_combined_diff,
+                !self.working,
+                cx,
+            ));
+            mode_buttons.push(conflict_mode_button(
+                "Combined diff",
+                true,
+                self.conflict_show_combined_diff,
+                !self.working,
+                cx,
+            ));
+        }
+
+        let mut body_children: Vec<AnyElement> = Vec::new();
+        if selected_file.is_none() {
+            body_children.push(
+                div()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(rgb(0xc9d1d9))
+                            .child("Choose a file in Changes to inspect its diff."),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child("Staged and unstaged sides can differ; switch modes in the header when both exist."),
+                    )
+                    .into_any_element(),
+            );
+        } else if let Some(error) = &self.diff_error {
+            body_children.push(render_inline_error(error));
+        } else if self.diff_loading {
+            body_children.push(
+                div()
+                    .p_5()
+                    .text_color(rgb(MUTED))
+                    .child("Reading diff...")
+                    .into_any_element(),
+            );
+        } else if let Some(details) = &self.conflict {
+            body_children.push(self.render_conflict_details(details, window, cx));
+        } else if let Some(diff) = &self.diff {
+            if diff.is_binary {
+                body_children.push(
+                    div()
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("Binary file"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(MUTED))
+                                .child("No textual diff is available for this file."),
+                        )
+                        .into_any_element(),
+                );
+            } else if diff.hunks.is_empty() {
+                body_children.push(
+                    div()
+                        .p_5()
+                        .text_color(rgb(MUTED))
+                        .child("No textual changes to display.")
+                        .into_any_element(),
+                );
+            } else {
+                let mut lines: Vec<AnyElement> = Vec::new();
+                let source_staged = diff.staged;
+                let hunk_action_supported = selected_file.is_some_and(|file| {
+                    !file.conflicted
+                        && file.kind == FileChangeKindView::Modified
+                        && if source_staged {
+                            file.staged
+                        } else {
+                            file.unstaged
+                        }
+                });
+                let hunk_action_enabled = !self.working && hunk_action_supported;
+                let hunk_count = self.selected_hunks.len();
+                let line_count = self.selected_lines.len();
+                for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+                    let heading = hunk.section_heading.as_deref().unwrap_or("");
+                    let hunk_selected = self.selected_hunks.contains(&hunk_index);
+                    let mut header =
+                        div()
+                            .id(("hunk-header", hunk_index))
+                            .debug_selector(move || format!("hunk-header-{hunk_index}"))
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .bg(rgb(0x172338))
+                            .text_color(rgb(0x79c0ff))
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .child(div().min_w(px(0.)).flex_1().whitespace_nowrap().child(
+                                format!(
+                                    "@@ -{},{} +{},{} @@ {}",
+                                    hunk.old_start,
+                                    hunk.old_count,
+                                    hunk.new_start,
+                                    hunk.new_count,
+                                    heading
+                                ),
+                            ));
+                    if hunk_action_supported {
+                        let select_id = format!("select-hunk-{hunk_index}");
+                        let select_debug = select_id.clone();
+                        header = header.child(
+                            div()
+                                .id(select_id)
+                                .debug_selector(move || select_debug.clone())
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(if hunk_selected { ACCENT } else { BORDER }))
+                                .bg(rgb(if hunk_selected {
+                                    ACCENT_DARK
+                                } else {
+                                    PANEL_ALT
+                                }))
+                                .font_family("Segoe UI")
+                                .text_size(px(10.))
+                                .text_color(rgb(if hunk_selected {
+                                    0xffffff
+                                } else if hunk_action_enabled {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                }))
+                                .when(hunk_action_enabled, |element| {
+                                    element.cursor(CursorStyle::PointingHand)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_hunk_selection(hunk_index, cx);
+                                }))
+                                .child(if hunk_selected { "Selected" } else { "Select" }),
+                        );
+                        let action_id = format!(
+                            "{}-hunk-{hunk_index}",
+                            if source_staged { "unstage" } else { "stage" }
+                        );
+                        let action_debug = action_id.clone();
+                        header = header.child(
+                            div()
+                                .id(action_id)
+                                .debug_selector(move || action_debug.clone())
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(BORDER))
+                                .bg(rgb(PANEL_ALT))
+                                .font_family("Segoe UI")
+                                .text_size(px(10.))
+                                .text_color(rgb(if hunk_action_enabled { ACCENT } else { MUTED }))
+                                .when(hunk_action_enabled, |element| {
+                                    element.cursor(CursorStyle::PointingHand)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if source_staged {
+                                        this.request_unstage_hunk(hunk_index, cx);
+                                    } else {
+                                        this.request_stage_hunk(hunk_index, cx);
+                                    }
+                                }))
+                                .child(if source_staged {
+                                    "Unstage hunk"
+                                } else {
+                                    "Stage hunk"
+                                }),
+                        );
+                    }
+                    lines.push(header.into_any_element());
+                    for (line_index, line) in hunk.lines.iter().enumerate() {
+                        let (prefix, color, background) = match line.kind {
+                            DiffLineKindView::Context => (" ", 0xc9d1d9, PANEL),
+                            DiffLineKindView::Addition => ("+", 0xaff5b4, 0x102b1c),
+                            DiffLineKindView::Deletion => ("-", 0xffdcd7, 0x37171c),
+                            DiffLineKindView::Note => ("", MUTED, PANEL),
+                        };
+                        let line_selected = self.selected_lines.contains(&DiffLineSelection {
+                            hunk_index,
+                            line_index,
+                        });
+                        let mut row = div()
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py(px(1.))
+                            .bg(rgb(background))
+                            .text_color(rgb(color))
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .whitespace_nowrap();
+                        if hunk_action_supported {
+                            if matches!(
+                                line.kind,
+                                DiffLineKindView::Addition | DiffLineKindView::Deletion
+                            ) {
+                                let select_id = format!("select-line-{hunk_index}-{line_index}");
+                                let select_debug = select_id.clone();
+                                row = row.child(
+                                    div()
+                                        .id(select_id)
+                                        .debug_selector(move || select_debug.clone())
+                                        .flex_none()
+                                        .size(px(14.))
+                                        .rounded(px(3.))
+                                        .border_1()
+                                        .border_color(rgb(if line_selected {
+                                            ACCENT
+                                        } else {
+                                            BORDER
+                                        }))
+                                        .bg(rgb(if line_selected { ACCENT_DARK } else { INPUT_BG }))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(0xffffff))
+                                        .when(hunk_action_enabled, |element| {
+                                            element.cursor(CursorStyle::PointingHand)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_line_selection(hunk_index, line_index, cx);
+                                        }))
+                                        .child(if line_selected { "✓" } else { "" }),
+                                );
+                            } else {
+                                row = row.child(div().flex_none().size(px(14.)));
+                            }
+                        }
+                        row = row.child(format!("{prefix}{}", line.content));
+                        lines.push(row.into_any_element());
+                    }
+                }
+                if hunk_action_supported && (line_count > 0 || hunk_count > 0) {
+                    let line_mode = line_count > 0;
+                    let count = if line_mode { line_count } else { hunk_count };
+                    let batch_id = if line_mode {
+                        if source_staged {
+                            "unstage-selected-lines-button"
+                        } else {
+                            "stage-selected-lines-button"
+                        }
+                    } else if source_staged {
+                        "unstage-selected-hunks-button"
+                    } else {
+                        "stage-selected-hunks-button"
+                    };
+                    let batch_debug = batch_id.to_owned();
+                    let batch_label = if line_mode {
+                        if source_staged {
+                            format!("Unstage selected lines ({count})")
+                        } else {
+                            format!("Stage selected lines ({count})")
+                        }
+                    } else if source_staged {
+                        format!("Unstage selected hunks ({count})")
+                    } else {
+                        format!("Stage selected hunks ({count})")
+                    };
+                    let clear_id = if line_mode {
+                        "clear-line-selection-button"
+                    } else {
+                        "clear-hunk-selection-button"
+                    };
+                    let clear_debug = clear_id.to_owned();
+                    let summary = if line_mode {
+                        format!("{count} line(s) selected")
+                    } else {
+                        format!("{count} hunk(s) selected")
+                    };
+                    let enabled = !self.working;
+                    body_children.push(
+                        div()
+                            .w_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(0x13233a))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT))
+                                    .child(summary),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(clear_id)
+                                            .debug_selector(move || clear_debug.clone())
+                                            .flex_none()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .bg(rgb(PANEL_ALT))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(if enabled { TEXT } else { MUTED }))
+                                            .when(enabled, |element| {
+                                                element.cursor(CursorStyle::PointingHand)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_diff_selection(cx);
+                                            }))
+                                            .child("Clear selection"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(batch_id)
+                                            .debug_selector(move || batch_debug.clone())
+                                            .flex_none()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                                            .when(enabled, |element| {
+                                                element.cursor(CursorStyle::PointingHand)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if line_mode {
+                                                    this.request_selected_lines(cx);
+                                                } else {
+                                                    this.request_selected_hunks(cx);
+                                                }
+                                            }))
+                                            .child(batch_label),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                body_children.push(
+                    div()
+                        .id("diff-scroll")
+                        .debug_selector(|| "diff-scroll".into())
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_scroll()
+                        .child(div().flex().flex_col().min_w_full().children(lines))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            body_children.push(
+                div()
+                    .p_5()
+                    .text_color(rgb(MUTED))
+                    .child("Reading diff...")
+                    .into_any_element(),
+            );
+        }
+
+        panel_style()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(header_left)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .children(mode_buttons),
+                    ),
+            )
+            .children(body_children)
+            .into_any_element()
+    }
+
+    fn render_conflict_details(
+        &self,
+        details: &ConflictDetailsView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut column = div().flex().flex_col().gap_3();
+        let (notice, color, background, border) = if !details.worktree_present {
+            (
+                "The working tree file is missing. This is expected for some modify/delete conflicts; review the available index stages before marking resolved.",
+                AMBER,
+                0x2a2214,
+                0x7a5a2f,
+            )
+        } else if details.worktree_has_conflict_markers {
+            (
+                "The working-tree file on disk still looks like it contains conflict markers (<<<<<<<, =======, >>>>>>>, or |||||||). Edit it below or in your own editor and remove every marker before marking it resolved. This notice reflects the file on disk, not unsaved editor text, and does not block the button.",
+                AMBER,
+                0x2a2214,
+                0x7a5a2f,
+            )
+        } else {
+            (
+                "No conflict markers were detected in the working-tree copy on disk. Review the result before marking resolved; this notice reflects the file on disk, not unsaved editor text, and is only a heuristic.",
+                MUTED,
+                PANEL_ALT,
+                BORDER,
+            )
+        };
+        column = column.child(
+            div()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(background))
+                .p_3()
+                .text_size(px(12.))
+                .text_color(rgb(color))
+                .whitespace_normal()
+                .child(notice),
+        );
+        if let Some(pending) = self
+            .pending_conflict_side
+            .as_ref()
+            .filter(|pending| pending.path == details.path)
+        {
+            column = column.child(self.render_conflict_side_confirmation(details, pending, cx));
+        } else {
+            column = column.child(self.render_conflict_side_actions(details, cx));
+        }
+        if Self::conflict_editor_editable(details) {
+            column = column.child(self.render_conflict_editor(details, window, cx));
+        } else {
+            column = column.child(render_conflict_editor_unavailable(details));
+        }
+        if self.conflict_show_combined_diff {
+            column = column.child(self.render_combined_conflict_diff(details));
+        } else {
+            column = column.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child("INDEX STAGES (base = common ancestor, ours = current side, theirs = incoming side)"),
+            );
+            for kind in [
+                ConflictStageViewKind::Base,
+                ConflictStageViewKind::Ours,
+                ConflictStageViewKind::Theirs,
+            ] {
+                let stage = details.stages.iter().find(|stage| stage.stage == kind);
+                column = column.child(conflict_stage_section(kind, stage));
+            }
+        }
+
+        div()
+            .id("conflict-details")
+            .debug_selector(|| "conflict-details".into())
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_scroll()
+            .p_4()
+            .child(column)
+            .into_any_element()
+    }
+
+    fn render_conflict_editor(
+        &self,
+        details: &ConflictDetailsView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.conflict_editor_value.clone(),
+                false,
+                "Conflict file contents",
+                window,
+                cx,
+            )
+        });
+        if self.conflict_editor_path.as_deref() != Some(details.path.as_str())
+            || self.conflict_editor_baseline.is_none()
+        {
+            return div().into_any_element();
+        }
+
+        let editor_focus = editor.read(cx).focus_handle.clone();
+        let editor_focused = editor_focus.is_focused(window);
+        let dirty = self.unsaved_conflict_draft(cx);
+        let enabled = !self.working;
+        let pending = self
+            .pending_conflict_save
+            .as_ref()
+            .filter(|pending| pending.path == details.path);
+        let has_pending = pending.is_some();
+        let save_enabled = enabled && dirty && !has_pending;
+        let discard_enabled = enabled && dirty;
+        let status_label = if has_pending {
+            "AWAITING SAVE CONFIRMATION"
+        } else if dirty {
+            "UNSAVED DRAFT"
+        } else {
+            "MATCHES WORKTREE"
+        };
+        let status_color = if dirty { AMBER } else { MUTED };
+        let help = if !details.worktree_present {
+            "The working-tree file is missing on disk. Text saved here creates the file. The Git index stays unmerged, so you must still select Mark resolved afterward."
+        } else {
+            "Edit the conflict text here. Save changes writes only the working-tree file on disk; the Git index stays unmerged, so you must still select Mark resolved afterward."
+        };
+
+        let editor_input = div()
+            .id("conflict-editor-input")
+            .debug_selector(|| "conflict-editor-input".into())
+            .key_context("TextInput")
+            .track_focus(&editor_focus)
+            .map(standard_actions(editor.clone()))
+            .on_action({
+                let editor = editor.clone();
+                move |_: &Enter, _window, cx| {
+                    editor.update(cx, |editor, cx| editor.insert_newline(cx));
+                }
+            })
+            .w_full()
+            .h(px(180.))
+            .p_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if editor_focused { ACCENT } else { BORDER }))
+            .bg(rgb(INPUT_BG))
+            .cursor(CursorStyle::IBeam)
+            .overflow_y_scroll()
+            .line_height(px(18.))
+            .text_size(px(12.))
+            .font_family("Consolas")
+            .text_color(rgb(TEXT))
+            .child(editor.cached(StyleRefinement::default().w_full()));
+
+        let save_button = div()
+            .id("save-conflict-draft-button")
+            .debug_selector(|| "save-conflict-draft-button".into())
+            .flex_none()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if save_enabled { ACCENT } else { BORDER }))
+            .bg(rgb(if save_enabled { ACCENT_DARK } else { 0x1b2a3f }))
+            .text_size(px(11.))
+            .text_color(rgb(if save_enabled { 0xffffff } else { MUTED }))
+            .when(save_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.request_save_conflict_draft(cx)))
+            .child("Save changes");
+
+        let discard_button = div()
+            .id("discard-conflict-draft-button")
+            .debug_selector(|| "discard-conflict-draft-button".into())
+            .flex_none()
+            .px_3()
+            .py_1()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .text_size(px(11.))
+            .text_color(rgb(if discard_enabled { TEXT } else { MUTED }))
+            .when(discard_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.discard_conflict_draft(cx)))
+            .child("Discard draft");
+
+        let mut section = div()
+            .id("conflict-editor")
+            .debug_selector(|| "conflict-editor".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(ACCENT))
+                            .child("CONFLICT EDITOR"),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "conflict-editor-status".into())
+                            .text_size(px(10.))
+                            .text_color(rgb(status_color))
+                            .child(status_label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(help),
+            )
+            .child(editor_input)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(save_button)
+                    .child(discard_button),
+            );
+        if let Some(pending) = pending {
+            section = section
+                .child(self.render_conflict_save_confirmation(details, pending, enabled, cx));
+        }
+        section.into_any_element()
+    }
+
+    fn render_conflict_save_confirmation(
+        &self,
+        details: &ConflictDetailsView,
+        pending: &PendingConflictSave,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("conflict-save-confirmation")
+            .debug_selector(|| "conflict-save-confirmation".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0x7a5a2f))
+            .bg(rgb(0x2a2214))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(format!("Save these edits to {}?", details.path)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(format!(
+                        "This replaces the working-tree file on disk with the confirmed draft ({} bytes). External edits made since the draft was loaded will be overwritten. The Git index stays unmerged, so you must still review the file and select Mark resolved afterward.",
+                        pending.text.len()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-save-conflict-draft")
+                            .debug_selector(|| "cancel-save-conflict-draft".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_save_conflict_draft(cx)
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-save-conflict-draft")
+                            .debug_selector(|| "confirm-save-conflict-draft".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_save_conflict_draft(cx)
+                            }))
+                            .child("Confirm save"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_conflict_side_actions(
+        &self,
+        details: &ConflictDetailsView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ours_available = details
+            .stages
+            .iter()
+            .any(|stage| stage.stage == ConflictStageViewKind::Ours);
+        let theirs_available = details
+            .stages
+            .iter()
+            .any(|stage| stage.stage == ConflictStageViewKind::Theirs);
+        if !ours_available && !theirs_available {
+            return div().into_any_element();
+        }
+
+        let draft_dirty = self.unsaved_conflict_draft(cx);
+        let help = if draft_dirty {
+            "TAKE SIDE: replace the working-tree file with one existing index stage. The index stays unmerged, and you must still select Mark resolved after reviewing it. Save or discard your conflict editor draft before taking a side."
+        } else {
+            "TAKE SIDE: replace the working-tree file with one existing index stage. The index stays unmerged, and you must still select Mark resolved after reviewing it."
+        };
+        let mut buttons = div().flex().items_center().gap_2();
+        if ours_available {
+            buttons = buttons.child(take_conflict_side_button(
+                "Take ours",
+                ConflictStageViewKind::Ours,
+                details.path.clone(),
+                !self.working && !draft_dirty,
+                cx,
+            ));
+        }
+        if theirs_available {
+            buttons = buttons.child(take_conflict_side_button(
+                "Take theirs",
+                ConflictStageViewKind::Theirs,
+                details.path.clone(),
+                !self.working && !draft_dirty,
+                cx,
+            ));
+        }
+
+        div()
+            .id("conflict-side-actions")
+            .debug_selector(|| "conflict-side-actions".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(help),
+            )
+            .child(buttons)
+            .into_any_element()
+    }
+
+    fn render_conflict_side_confirmation(
+        &self,
+        details: &ConflictDetailsView,
+        pending: &PendingConflictSide,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = pending.stage.label();
+        let stage_number = pending.stage.number();
+        let enabled = !self.working;
+        div()
+            .id("take-conflict-side-confirmation")
+            .debug_selector(|| "take-conflict-side-confirmation".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(0x7a5a2f))
+            .bg(rgb(0x2a2214))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(format!("Take {label} for {}?", details.path)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(format!(
+                        "This replaces the working-tree file with the {label} (stage {stage_number}) index content. Your current unresolved edits to this file will be lost. The Git index stays unmerged, so you must still review the file and select Mark resolved afterward."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-take-conflict-side")
+                            .debug_selector(|| "cancel-take-conflict-side".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_take_conflict_side(cx)
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-take-conflict-side")
+                            .debug_selector(|| "confirm-take-conflict-side".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                            .when(enabled, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_take_conflict_side(cx)
+                            }))
+                            .child(format!("Confirm take {label}")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_combined_conflict_diff(&self, details: &ConflictDetailsView) -> AnyElement {
+        let diff = &details.combined_diff;
+        if diff.is_binary {
+            return div()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .whitespace_normal()
+                .child("Git reports binary files differ for this conflict, so no combined text diff is available. Use Stages to inspect the file.")
+                .into_any_element();
+        }
+        if diff.unmerged_path {
+            return div()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .whitespace_normal()
+                .child("Git reports an unmerged path but produced no combined diff (common for modify/delete conflicts). Use Stages to review the available sides.")
+                .into_any_element();
+        }
+        if diff.hunks.is_empty() {
+            return div()
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .whitespace_normal()
+                .child("Git produced no combined diff hunks for this path. Use Stages to review the index contents.")
+                .into_any_element();
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        rows.push(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(MUTED))
+                .whitespace_normal()
+                .child("COMBINED DIFF (git diff --cc). Prefix columns follow the combined parent order; a standard two-parent conflict shows ours then theirs.")
+                .into_any_element(),
+        );
+        for hunk in &diff.hunks {
+            rows.push(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x172338))
+                    .text_color(rgb(0x79c0ff))
+                    .font_family("Consolas")
+                    .text_size(px(12.))
+                    .whitespace_nowrap()
+                    .child(hunk.header.clone())
+                    .into_any_element(),
+            );
+            for line in &hunk.lines {
+                let (color, background) = combined_diff_line_colors(&line.prefix);
+                rows.push(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px_3()
+                        .py(px(1.))
+                        .bg(rgb(background))
+                        .text_color(rgb(color))
+                        .font_family("Consolas")
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .child(format!("{}{}", line.prefix, line.content))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        div()
+            .id("combined-diff")
+            .debug_selector(|| "combined-diff".into())
+            .flex()
+            .flex_col()
+            .child(div().flex().flex_col().min_w_full().children(rows))
+            .into_any_element()
+    }
+
+    fn render_commit_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let files = self
+            .repository
+            .as_ref()
+            .map(|repository| repository.files.as_slice())
+            .unwrap_or(&[]);
+        let staged = files
+            .iter()
+            .filter(|file| file.staged && !file.conflicted)
+            .count();
+        let conflicts = files.iter().filter(|file| file.conflicted).count();
+        let operation_in_progress = self
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.operation);
+        let unborn = self
+            .repository
+            .as_ref()
+            .is_some_and(|repository| repository.branch.unborn);
+        let message_editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.message_value.clone(),
+                false,
+                "Summary (required)",
+                window,
+                cx,
+            )
+        });
+        let message_focus = message_editor.read(cx).focus_handle.clone();
+        let message_focused = message_focus.is_focused(window);
+        let hint = if let Some(operation) = operation_in_progress {
+            format!(
+                "Finish or abort the {} from the operation banner before committing.",
+                operation.label()
+            )
+        } else {
+            commit_hint(staged, conflicts, self.amend && !unborn, unborn)
+        };
+
+        let message_field = div()
+            .id("commit-message-input")
+            .debug_selector(|| "commit-message-input".into())
+            .key_context("TextInput")
+            .track_focus(&message_focus)
+            .map(standard_actions(message_editor.clone()))
+            .on_action({
+                let editor = message_editor.clone();
+                move |_: &Enter, _window, cx| {
+                    editor.update(cx, |editor, cx| editor.insert_newline(cx));
+                }
+            })
+            .w_full()
+            .h(px(82.))
+            .p_2()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if message_focused { ACCENT } else { BORDER }))
+            .bg(rgb(INPUT_BG))
+            .cursor(CursorStyle::IBeam)
+            .overflow_y_scroll()
+            .line_height(px(20.))
+            .text_size(px(13.))
+            .text_color(rgb(TEXT))
+            .child(message_editor.cached(StyleRefinement::default().w_full()));
+
+        let is_amend = self.amend && !unborn;
+        let amend_color = if self.working || unborn || operation_in_progress.is_some() {
+            MUTED
+        } else {
+            TEXT
+        };
+        let checkbox = div()
+            .id("amend-toggle")
+            .debug_selector(|| "amend-toggle".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(
+                !self.working && !unborn && operation_in_progress.is_none(),
+                |element| element.cursor(CursorStyle::PointingHand),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.working
+                    || this
+                        .repository
+                        .as_ref()
+                        .is_some_and(|repo| repo.branch.unborn || repo.operation.is_some())
+                {
+                    return;
+                }
+                this.amend = !this.amend;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(if is_amend { ACCENT } else { BORDER }))
+                    .bg(rgb(if is_amend { ACCENT_DARK } else { INPUT_BG }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xffffff))
+                    .child(if is_amend { "✓" } else { "" }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(amend_color))
+                    .child("Amend last commit"),
+            );
+
+        let commit_enabled = !self.working
+            && operation_in_progress.is_none()
+            && conflicts == 0
+            && (self.amend || staged > 0);
+        let commit_label = if self.working {
+            "Working..."
+        } else if self.amend && !unborn {
+            "Amend commit"
+        } else {
+            "Commit staged changes"
+        };
+        let commit_button = div()
+            .id("commit-button")
+            .debug_selector(|| "commit-button".into())
+            .flex_none()
+            .h(px(34.))
+            .px_4()
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .bg(rgb(if commit_enabled {
+                ACCENT_DARK
+            } else {
+                0x1b2a3f
+            }))
+            .text_color(rgb(if commit_enabled { 0xffffff } else { MUTED }))
+            .when(commit_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.request_commit(cx)))
+            .child(commit_label);
+
+        panel_style()
+            .flex_none()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(muted_label("CREATE A COMMIT"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(if staged > 0 { GREEN } else { MUTED }))
+                            .child(format!("{staged} staged")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(if conflicts > 0 || operation_in_progress.is_some() {
+                        AMBER
+                    } else {
+                        MUTED
+                    }))
+                    .child(hint),
+            )
+            .child(muted_label("COMMIT MESSAGE"))
+            .child(message_field)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .mt_1()
+                    .child(checkbox)
+                    .child(commit_button),
+            )
+            .into_any_element()
+    }
+
+    fn render_operation_banner(
+        &self,
+        operation: RepositoryOperationView,
+        view: &RepositoryView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let conflict_count = view.files.iter().filter(|file| file.conflicted).count();
+        let label = operation.label();
+        let title = operation_title(operation);
+        let rebase_pause = (operation == RepositoryOperationView::Rebase)
+            .then_some(view.rebase_pause.as_ref())
+            .flatten();
+        let pause_kind = rebase_pause.map(|pause| pause.kind);
+        let commit_description =
+            |pause: &ghd_contracts::RebasePauseView| match (&pause.commit_oid, &pause.subject) {
+                (Some(oid), Some(subject)) => {
+                    format!("commit {} \"{subject}\"", short_oid(oid))
+                }
+                (Some(oid), None) => format!("commit {}", short_oid(oid)),
+                (None, Some(subject)) => format!("the commit with subject \"{subject}\""),
+                (None, None) => "the current step".to_owned(),
+            };
+        let mut column = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(AMBER))
+                        .child(format!("{title} in progress")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(format!("{conflict_count} conflicted file(s)")),
+                ),
+        );
+        if let Some(kind) = pause_kind
+            && let Some(chip) = rebase_pause_chip(kind)
+        {
+            let slug = rebase_pause_slug(kind);
+            column = column.child(
+                div()
+                    .id("rebase-pause-chip")
+                    .debug_selector(move || format!("rebase-pause-{slug}"))
+                    .flex_none()
+                    .self_start()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(0x7a5a2f))
+                    .bg(rgb(0x1f1a12))
+                    .text_size(px(10.))
+                    .text_color(rgb(AMBER))
+                    .child(chip),
+            );
+        }
+
+        if let Some(pending) = self
+            .pending_operation_control
+            .filter(|pending| pending.operation() == operation)
+        {
+            column = column.child(self.render_operation_control_confirmation(pending, cx));
+        } else {
+            let conflict_detail = if conflict_count > 0 {
+                format!(
+                    "{conflict_count} conflicted file(s) remain. Resolve them in your editor, then use Mark resolved on each file. Continue requires no conflicts. Quit and Abort are available while conflicts remain, and Skip can discard the current step."
+                )
+            } else {
+                format!(
+                    "No conflicted files remain. Review staged changes, then Continue {label}, quit, or abort. Skip discards the current step."
+                )
+            };
+            let detail = match (operation, pause_kind) {
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Edit)) => {
+                    let commit = rebase_pause
+                        .map(commit_description)
+                        .unwrap_or_else(|| "the current step".to_owned());
+                    format!(
+                        "Rebase is paused for edit at {commit}. Git has already applied this commit at HEAD and is waiting for you to amend it. Review or edit files with your editor, stage any changes, then Continue. Use Abort to return to the pre-rebase branch. Skip is hidden at edit stops because Git's --skip does not drop this commit."
+                    )
+                }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Reword)) => {
+                    let commit = rebase_pause
+                        .map(commit_description)
+                        .unwrap_or_else(|| "the current step".to_owned());
+                    format!(
+                        "Rebase is paused at a reword step for {commit}; Git's message editor did not finish. The editor below starts with Git's prepared message. Edit it and select Apply message & continue to replace only this commit's message (its tree and author stay unchanged) and resume. Skip is hidden at reword stops because Git's --skip does not drop this commit."
+                    )
+                }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Break)) => {
+                    "Rebase is paused at a break instruction. Inspect the repository, then Continue to resume. Skip is hidden at break stops because Git's --skip acts like Continue here.".to_owned()
+                }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::EmptyCommit)) => {
+                    let commit = rebase_pause
+                        .map(commit_description)
+                        .unwrap_or_else(|| "the current step".to_owned());
+                    format!(
+                        "Rebase is stopped because {commit} became empty: there is no conflict and nothing staged to commit. Continue drops this empty commit and continues; Skip also drops it. Keep empty & continue creates an empty commit from the stopped commit's message and author, then resumes."
+                    )
+                }
+                _ => conflict_detail,
+            };
+            let detail = if operation == RepositoryOperationView::Merge {
+                detail
+                    .replace(
+                        ", and Skip can discard the current step",
+                        ". Skip is not available for merge",
+                    )
+                    .replace(
+                        " Skip discards the current step.",
+                        " Skip is not available for merge.",
+                    )
+            } else {
+                detail
+            };
+            column = column.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xc9d1d9))
+                    .whitespace_normal()
+                    .child(detail),
+            );
+            if pause_kind == Some(RebasePauseKindView::Reword) {
+                column = column.child(self.render_reword_message_editor(window, cx));
+            }
+            let continue_enabled = !self.working && conflict_count == 0;
+            let action_enabled = !self.working;
+            let continue_label = if pause_kind == Some(RebasePauseKindView::Reword) {
+                "Apply message & continue".to_owned()
+            } else {
+                format!("Continue {label}")
+            };
+            let continue_id = format!("continue-{label}-button");
+            let continue_debug = continue_id.clone();
+            let skip_id = format!("skip-{label}-button");
+            let skip_debug = skip_id.clone();
+            let quit_id = format!("quit-{label}-button");
+            let quit_debug = quit_id.clone();
+            let abort_id = format!("abort-{label}-button");
+            let abort_debug = abort_id.clone();
+            let mut actions = div().flex().flex_wrap().items_center().gap_2().child(
+                div()
+                    .id(continue_id)
+                    .debug_selector(move || continue_debug.clone())
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(rgb(if continue_enabled {
+                        ACCENT_DARK
+                    } else {
+                        0x1b2a3f
+                    }))
+                    .text_size(px(11.))
+                    .text_color(rgb(if continue_enabled { 0xffffff } else { MUTED }))
+                    .when(continue_enabled, |element| {
+                        element.cursor(CursorStyle::PointingHand)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.request_continue_operation(cx)))
+                    .child(continue_label),
+            );
+            if pause_kind == Some(RebasePauseKindView::EmptyCommit) {
+                let keep_enabled = !self.working;
+                actions = actions.child(
+                    div()
+                        .id("keep-empty-rebase-button")
+                        .debug_selector(|| "keep-empty-rebase-button".into())
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x2f6f4f))
+                        .bg(rgb(0x173524))
+                        .text_size(px(11.))
+                        .text_color(rgb(if keep_enabled { GREEN } else { MUTED }))
+                        .when(keep_enabled, |element| {
+                            element.cursor(CursorStyle::PointingHand)
+                        })
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.request_keep_empty_rebase_commit(cx)),
+                        )
+                        .child("Keep empty & continue"),
+                );
+            }
+            if operation != RepositoryOperationView::Merge
+                && pause_kind.is_none_or(rebase_pause_allows_skip)
+            {
+                actions = actions.child(
+                    div()
+                        .id(skip_id)
+                        .debug_selector(move || skip_debug.clone())
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x7a5a2f))
+                        .bg(rgb(PANEL_ALT))
+                        .text_size(px(11.))
+                        .text_color(rgb(if action_enabled { AMBER } else { MUTED }))
+                        .when(action_enabled, |element| {
+                            element.cursor(CursorStyle::PointingHand)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_skip_operation_confirmation(cx)
+                        }))
+                        .child(format!("Skip {label} step")),
+                );
+            }
+            actions = actions
+                .child(
+                    div()
+                        .id(quit_id)
+                        .debug_selector(move || quit_debug.clone())
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x7a5a2f))
+                        .bg(rgb(PANEL_ALT))
+                        .text_size(px(11.))
+                        .text_color(rgb(if action_enabled { AMBER } else { MUTED }))
+                        .when(action_enabled, |element| {
+                            element.cursor(CursorStyle::PointingHand)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_quit_operation_confirmation(cx)
+                        }))
+                        .child(format!("Quit {label}")),
+                )
+                .child(
+                    div()
+                        .id(abort_id)
+                        .debug_selector(move || abort_debug.clone())
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0x7a3036))
+                        .bg(rgb(0x21151a))
+                        .text_size(px(11.))
+                        .text_color(rgb(if action_enabled { RED } else { MUTED }))
+                        .when(action_enabled, |element| {
+                            element.cursor(CursorStyle::PointingHand)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_abort_operation_confirmation(cx)
+                        }))
+                        .child(format!("Abort {label}")),
+                );
+            column = column.child(actions);
+        }
+
+        div()
+            .id("operation-banner")
+            .debug_selector(|| "operation-banner".into())
+            .flex_none()
+            .mx_4()
+            .mt_3()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(0x7a5a2f))
+            .bg(rgb(0x2a2214))
+            .child(column)
+            .into_any_element()
+    }
+
+    fn render_reword_message_editor(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.reword_message_value.clone(),
+                false,
+                "Commit message",
+                window,
+                cx,
+            )
+        });
+        let focus_handle = editor.read(cx).focus_handle.clone();
+        let focused = focus_handle.is_focused(window);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(muted_label("REWORD MESSAGE"))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .whitespace_normal()
+                    .child(
+                        "Only the commit message is replaced. The commit's tree and author are preserved.",
+                    ),
+            )
+            .child(
+                div()
+                    .id("reword-message-input")
+                    .debug_selector(|| "reword-message-input".into())
+                    .key_context("TextInput")
+                    .track_focus(&focus_handle)
+                    .map(standard_actions(editor.clone()))
+                    .on_action({
+                        let editor = editor.clone();
+                        move |_: &Enter, _, cx| {
+                            editor.update(cx, |editor, cx| editor.insert_newline(cx));
+                        }
+                    })
+                    .w_full()
+                    .h(px(96.))
+                    .p_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if focused { ACCENT } else { BORDER }))
+                    .bg(rgb(INPUT_BG))
+                    .cursor(CursorStyle::IBeam)
+                    .overflow_y_scroll()
+                    .line_height(px(18.))
+                    .text_size(px(13.))
+                    .text_color(rgb(TEXT))
+                    .child(editor.cached(StyleRefinement::default().w_full())),
+            )
+            .into_any_element()
+    }
+
+    fn render_operation_control_confirmation(
+        &self,
+        pending: PendingOperationControl,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let operation = pending.operation();
+        let label = operation.label();
+        let action = pending.action_label();
+        let cancel_id = format!("cancel-{action}-{label}");
+        let cancel_debug = cancel_id.clone();
+        let confirm_id = format!("confirm-{action}-{label}");
+        let confirm_debug = confirm_id.clone();
+        let (heading, detail, confirm_label, confirm_color) = match pending {
+            PendingOperationControl::Abort(_) => (
+                format!("Abort the current {label}?"),
+                format!(
+                    "Abort the current {label} and restore the pre-operation working tree? Conflict resolution progress will be lost."
+                ),
+                "Confirm abort",
+                0x8b2c2c,
+            ),
+            PendingOperationControl::Skip(_) => {
+                let detail = match operation {
+                    RepositoryOperationView::Rebase => {
+                        "Git will discard the conflict state for this patch, skip the current patch, and continue replaying the remaining commits. Your conflict edits may be lost, and Git may pause again on a later conflict."
+                    }
+                    RepositoryOperationView::CherryPick => {
+                        "Git will discard this cherry-pick's conflict state and skip the current commit, continuing with any remaining commits. The skipped commit's changes are not applied to the current branch."
+                    }
+                    RepositoryOperationView::Revert => {
+                        "Git will discard this revert's conflict state and skip the current step, continuing with any remaining commits. The skipped commit is not reverted."
+                    }
+                    RepositoryOperationView::Merge => {
+                        "Skip is not available for merge. Cancel and choose Continue or Abort."
+                    }
+                };
+                (
+                    format!("Skip the current {label} step?"),
+                    detail.to_owned(),
+                    "Confirm skip",
+                    ACCENT_DARK,
+                )
+            }
+            PendingOperationControl::Quit(_) => {
+                let detail = match operation {
+                    RepositoryOperationView::Merge => {
+                        "Quit forgets the merge in progress but leaves the index and working tree exactly as they are, including conflicts. The branch and HEAD are unchanged, but this app will no longer offer Continue or Abort. You will need to finish or recover with Git CLI."
+                    }
+                    RepositoryOperationView::Rebase => {
+                        "Quit stops tracking the rebase but does not restore the original branch. HEAD remains where it is (usually detached), and the index and working tree are left unchanged, including conflicts. This app will no longer offer Continue or Abort; you must recover the branch with Git."
+                    }
+                    RepositoryOperationView::CherryPick => {
+                        "Quit forgets the cherry-pick in progress but leaves the current branch, index, and working tree unchanged, including conflicts or staged changes. This app will no longer offer Continue or Abort; recover or finish with Git CLI."
+                    }
+                    RepositoryOperationView::Revert => {
+                        "Quit forgets the revert in progress but leaves the current branch, index, and working tree unchanged, including conflicts or staged changes. This app will no longer offer Continue or Abort; recover or finish with Git CLI."
+                    }
+                };
+                (
+                    format!("Quit the current {label}?"),
+                    detail.to_owned(),
+                    "Confirm quit",
+                    0x8b5a2c,
+                )
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(cancel_id)
+                            .debug_selector(move || cancel_debug.clone())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.cancel_operation_control(cx)),
+                            )
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id(confirm_id)
+                            .debug_selector(move || confirm_debug.clone())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(confirm_color))
+                            .text_size(px(11.))
+                            .text_color(rgb(0xffffff))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_operation_control(cx)),
+                            )
+                            .child(confirm_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_start_operation_confirmation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.pending_operation_start.as_ref() else {
+            return div().into_any_element();
+        };
+        let current = self
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.branch.head.clone())
+            .unwrap_or_else(|| "the current branch".to_owned());
+        let (heading, detail) = match pending {
+            PendingOperationStart::Rebase {
+                branch_full_name,
+                empty_mode,
+            } => {
+                let target = branch_full_name
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(branch_full_name);
+                let empty_note = rebase_empty_mode_confirmation(*empty_mode);
+                (
+                    "Rebase the current branch?",
+                    format!(
+                        "Rebase {current} onto {target}? Commits on {current} are replayed onto {target}, which rewrites history. {empty_note} If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    ),
+                )
+            }
+            PendingOperationStart::CherryPick {
+                commit_oid,
+                allow_empty,
+            } => {
+                let short = short_oid(commit_oid);
+                let subject = self
+                    .history
+                    .iter()
+                    .find(|commit| commit.oid == *commit_oid)
+                    .map(|commit| commit.subject.clone())
+                    .unwrap_or_else(|| "(commit no longer listed)".to_owned());
+                let allow_empty_note = if *allow_empty {
+                    " Git will receive --allow-empty, so a commit that was already empty is preserved instead of rejected."
+                } else {
+                    ""
+                };
+                (
+                    "Cherry-pick this commit?",
+                    format!(
+                        "Cherry-pick {short} \"{subject}\" into {current}?{allow_empty_note} If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    ),
+                )
+            }
+            PendingOperationStart::CherryPickRange {
+                commit_oids,
+                allow_empty,
+            } => {
+                let count = commit_oids.len();
+                let oldest = commit_oids
+                    .first()
+                    .map(|oid| short_oid(oid))
+                    .unwrap_or_else(|| "(unknown)".to_owned());
+                let newest = commit_oids
+                    .last()
+                    .map(|oid| short_oid(oid))
+                    .unwrap_or_else(|| "(unknown)".to_owned());
+                let allow_empty_note = if *allow_empty {
+                    " Git will receive --allow-empty so commits that were already empty are preserved."
+                } else {
+                    ""
+                };
+                (
+                    "Cherry-pick this commit range?",
+                    format!(
+                        "Cherry-pick {count} commits into {current}, oldest to newest ({oldest} → {newest})? Git applies each commit in sequence and may pause on a conflict.{allow_empty_note} Use the operation banner's Continue, Skip, Quit, or Abort then."
+                    ),
+                )
+            }
+            PendingOperationStart::Revert { commit_oid } => {
+                let short = short_oid(commit_oid);
+                let subject = self
+                    .history
+                    .iter()
+                    .find(|commit| commit.oid == *commit_oid)
+                    .map(|commit| commit.subject.clone())
+                    .unwrap_or_else(|| "(commit no longer listed)".to_owned());
+                (
+                    "Revert this commit?",
+                    format!(
+                        "Create a revert commit for {short} \"{subject}\" on {current}? If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    ),
+                )
+            }
+        };
+        let enabled = !self.working;
+        div()
+            .id("start-operation-confirmation")
+            .debug_selector(|| "start-operation-confirmation".into())
+            .flex_none()
+            .mx_4()
+            .mt_3()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(0x7a5a2f))
+            .bg(rgb(0x2a2214))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(AMBER))
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xffdcd7))
+                    .whitespace_normal()
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("cancel-start-operation")
+                            .debug_selector(|| "cancel-start-operation".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(TEXT))
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_start_operation(cx)))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-start-operation")
+                            .debug_selector(|| "confirm-start-operation".into())
+                            .flex_none()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_start_operation(cx)),
+                            )
+                            .child("Confirm operation"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(&self) -> AnyElement {
+        div()
+            .flex_none()
+            .h(px(30.))
+            .px_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x0b1118))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(11.))
+                    .text_color(rgb(if self.error.is_some() { RED } else { MUTED }))
+                    .child(self.status_message.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(rgb(if self.working { AMBER } else { GREEN }))
+                    .child(if self.working {
+                        "WORKING"
+                    } else {
+                        "GPUI · NATIVE · GIT CLI"
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_error_banner(error: &UiError) -> AnyElement {
+    let mut column = div().flex().flex_col().gap_1().child(
+        div().flex().items_center().gap_2().child(
+            div()
+                .text_color(rgb(RED))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(format!("{}  ·  {}", error.code, error.message)),
+        ),
+    );
+    if let Some(recovery) = &error.recovery {
+        column = column.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(0xc9d1d9))
+                .child(recovery.clone()),
+        );
+    }
+    div()
+        .flex_none()
+        .mx_4()
+        .mt_3()
+        .p_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(0x5b2a2f))
+        .bg(rgb(0x2a1518))
+        .child(column)
+        .into_any_element()
+}
+
+fn render_inline_error(error: &UiError) -> AnyElement {
+    let mut column = div().p_4().flex().flex_col().gap_1().child(
+        div()
+            .text_color(rgb(RED))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(error.message.clone()),
+    );
+    if let Some(recovery) = &error.recovery {
+        column = column.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(0xc9d1d9))
+                .child(recovery.clone()),
+        );
+    }
+    column
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(MUTED))
+                .child(error.code.clone()),
+        )
+        .into_any_element()
+}
+
+impl Render for DesktopApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .text_size(px(13.));
+        root = root.child(self.render_top_bar(window, cx));
+        if let Some(error) = &self.error {
+            root = root.child(render_error_banner(error));
+        }
+        if self.pending_operation_start.is_some() {
+            root = root.child(self.render_start_operation_confirmation(cx));
+        }
+        if let Some(view) = self.repository.as_ref()
+            && let Some(operation) = view.operation
+        {
+            root = root.child(self.render_operation_banner(operation, view, window, cx));
+        }
+        root = root
+            .child(self.render_body(window, cx))
+            .child(self.render_status_bar());
+        root
+    }
+}
+
+fn bind_text_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+        KeyBinding::new("enter", Enter, None),
+        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+    ]);
+}
+
+fn main() {
+    let explicit_path = std::env::args().nth(1);
+    let auto_open = explicit_path.is_some();
+    let initial_path = explicit_path
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+
+    application().run(move |cx: &mut App| {
+        bind_text_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1380.), px(900.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(1000.), px(680.))),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Desktop Rust".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |_, cx| {
+                let app = cx.new(|cx| DesktopApp::new(cx, initial_path));
+                if auto_open {
+                    app.update(cx, |app, cx| app.open_repository(cx));
+                }
+                app
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use gpui::{ClipboardItem, Modifiers, TestAppContext, VisualTestContext};
+
+    struct GitFixture {
+        directory: tempfile::TempDir,
+    }
+
+    impl GitFixture {
+        fn new() -> Self {
+            let repository = Self {
+                directory: tempfile::tempdir().expect("create temporary repository directory"),
+            };
+            repository.git(&["init", "-q", "-b", "main"]);
+            repository.git(&["config", "user.name", "Test User"]);
+            repository.git(&["config", "user.email", "test@example.invalid"]);
+            repository.git(&["config", "core.autocrlf", "false"]);
+            repository
+        }
+
+        fn path(&self) -> &Path {
+            self.directory.path()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .current_dir(self.path())
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("Git must be runnable for this test");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        fn git_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
+            let mut command = Command::new("git");
+            command
+                .current_dir(self.path())
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0");
+            for (name, value) in envs {
+                command.env(name, value);
+            }
+            command
+                .output()
+                .expect("Git must be runnable for this test")
+        }
+
+        fn git_expect_failure(&self, args: &[&str]) {
+            let output = Command::new("git")
+                .current_dir(self.path())
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("Git must be runnable for this test");
+            assert!(
+                !output.status.success(),
+                "git {args:?} should have paused on a conflict: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+
+        fn write(&self, relative_path: &str, contents: &str) {
+            let path = self.path().join(relative_path);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create fixture subdirectory");
+            }
+            fs::write(path, contents).expect("write fixture file");
+        }
+
+        fn commit(&self, message: &str) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "-m", message]);
+        }
+
+        fn head_oid(&self) -> String {
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    fn modified_repository() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("tracked.txt", "one\n");
+        repository.commit("initial commit");
+        repository.write("tracked.txt", "two\n");
+        repository
+    }
+
+    fn conflicted_merge_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("conflict.txt", "base\n");
+        repository.commit("initial commit");
+        repository.git(&["checkout", "-q", "-b", "feature/conflict"]);
+        repository.write("conflict.txt", "feature\n");
+        repository.commit("feature change");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("conflict.txt", "main\n");
+        repository.commit("main change");
+        repository
+    }
+
+    fn binary_conflicted_merge_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        fs::write(repository.path().join("bin.dat"), b"\0base\xff").expect("write base binary");
+        repository.commit("initial binary commit");
+        repository.git(&["checkout", "-q", "-b", "feature/conflict"]);
+        fs::write(repository.path().join("bin.dat"), b"\0feature\xff")
+            .expect("write feature binary");
+        repository.commit("feature binary change");
+        repository.git(&["checkout", "-q", "main"]);
+        fs::write(repository.path().join("bin.dat"), b"\0main\xff").expect("write main binary");
+        repository.commit("main binary change");
+        repository
+    }
+
+    fn rebase_conflict_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("conflict.txt", "base\n");
+        repository.commit("initial commit");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("conflict.txt", "feature one\n");
+        repository.commit("feature one");
+        repository.write("conflict.txt", "feature two\n");
+        repository.commit("feature two");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("conflict.txt", "main\n");
+        repository.commit("main change");
+        repository.git(&["checkout", "-q", "feature"]);
+        repository.git_expect_failure(&["rebase", "main"]);
+        repository
+    }
+
+    fn rebase_stack_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        for index in 1..=3 {
+            repository.write(
+                &format!("feature-{index}.txt"),
+                &format!("feature {index}\n"),
+            );
+            repository.commit(&format!("feature {index}"));
+        }
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("main.txt", "main\n");
+        repository.commit("main change");
+        repository.git(&["checkout", "-q", "feature"]);
+        repository
+    }
+
+    fn start_interactive_rebase_ui(
+        repository: &GitFixture,
+        shell_line: &str,
+        editor: &str,
+    ) -> std::process::Output {
+        let script = repository
+            .path()
+            .join(".git")
+            .join("ghd-test-sequence-editor.sh");
+        fs::write(&script, format!("#!/bin/sh\n{shell_line}\n"))
+            .expect("write sequence editor script");
+        let sequence_editor = format!("sh \"{}\"", script.to_string_lossy().replace('\\', "/"));
+        repository.git_with_env(
+            &["rebase", "-i", "main"],
+            &[
+                ("GIT_SEQUENCE_EDITOR", sequence_editor.as_str()),
+                ("GIT_EDITOR", editor),
+            ],
+        )
+    }
+
+    fn rebase_empty_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("file.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("file.txt", "upstream\n");
+        repository.commit("feature same change");
+        repository.write("later.txt", "later\n");
+        repository.commit("feature later");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("file.txt", "upstream\n");
+        repository.commit("main same change");
+        repository.git(&["checkout", "-q", "feature"]);
+        repository
+    }
+
+    fn hunk_stage_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        let mut lines: Vec<String> = (1..=20).map(|line| format!("line {line}")).collect();
+        repository.write("notes.txt", &format!("{}\n", lines.join("\n")));
+        repository.commit("base");
+        lines[1] = "line 2 changed".into();
+        lines[17] = "line 18 changed".into();
+        repository.write("notes.txt", &format!("{}\n", lines.join("\n")));
+        repository
+    }
+
+    fn hunk_batch_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        let mut lines: Vec<String> = (1..=30).map(|line| format!("line {line}")).collect();
+        repository.write("notes.txt", &format!("{}\n", lines.join("\n")));
+        repository.commit("base");
+        lines[1] = "line 2 changed".into();
+        lines[14] = "line 15 changed".into();
+        lines[27] = "line 28 changed".into();
+        repository.write("notes.txt", &format!("{}\n", lines.join("\n")));
+        repository
+    }
+
+    fn cherry_pick_conflict_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("conflict.txt", "base\n");
+        repository.commit("initial commit");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("conflict.txt", "picked change\n");
+        repository.commit("picked change");
+        let picked_oid = repository.head_oid();
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("conflict.txt", "main\n");
+        repository.commit("main change");
+        repository.git_expect_failure(&["cherry-pick", picked_oid.as_str()]);
+        repository
+    }
+
+    fn revert_conflict_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("conflict.txt", "base\n");
+        repository.commit("initial commit");
+        repository.write("conflict.txt", "change\n");
+        repository.commit("to revert");
+        let revert_target = repository.head_oid();
+        repository.write("conflict.txt", "later\n");
+        repository.commit("later");
+        repository.git_expect_failure(&["revert", "--no-edit", revert_target.as_str()]);
+        repository
+    }
+
+    fn clean_rebase_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "topic"]);
+        repository.write("topic.txt", "topic work\n");
+        repository.commit("topic work");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("main.txt", "main work\n");
+        repository.commit("main work");
+        repository.git(&["checkout", "-q", "topic"]);
+        repository
+    }
+
+    fn cherry_pick_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("feature.txt", "feature work\n");
+        repository.commit("feature work");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("main.txt", "main work\n");
+        repository.commit("main work");
+        repository
+    }
+
+    fn cherry_pick_empty_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.git(&["commit", "-q", "--allow-empty", "-m", "empty feature work"]);
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("main.txt", "main work\n");
+        repository.commit("main work");
+        repository
+    }
+
+    fn cherry_pick_range_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("a.txt", "range one\n");
+        repository.commit("range one");
+        repository.write("b.txt", "range two\n");
+        repository.commit("range two");
+        repository.write("c.txt", "range three\n");
+        repository.commit("range three");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("main.txt", "main work\n");
+        repository.commit("main work");
+        repository
+    }
+
+    fn revert_ui_fixture() -> GitFixture {
+        let repository = GitFixture::new();
+        repository.write("base.txt", "base\n");
+        repository.commit("base");
+        repository.write("feature.txt", "feature work\n");
+        repository.commit("add feature");
+        repository.write("later.txt", "later work\n");
+        repository.commit("later work");
+        repository
+    }
+
+    fn add_app(cx: &mut TestAppContext) -> (Entity<DesktopApp>, &mut VisualTestContext) {
+        // Git runs through a real Tokio worker and OS processes, outside GPUI's
+        // deterministic executor. Parking lets the test wait for those tasks.
+        cx.executor().allow_parking();
+        cx.update(bind_text_keys);
+        cx.add_window_view(|_, cx| DesktopApp::new(cx, String::new()))
+    }
+
+    fn app_state<T>(
+        app: &Entity<DesktopApp>,
+        cx: &VisualTestContext,
+        read: impl FnOnce(&DesktopApp) -> T,
+    ) -> T {
+        app.read_with(cx, |app, _| read(app))
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        click_with_modifiers(cx, selector, Modifiers::none());
+    }
+
+    fn click_with_modifiers(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+        modifiers: Modifiers,
+    ) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug selector `{selector}`"));
+        cx.simulate_click(bounds.center(), modifiers);
+    }
+
+    fn scroll_into_view(
+        cx: &mut VisualTestContext,
+        selector: &'static str,
+        scroller: &'static str,
+    ) {
+        for _ in 0..20 {
+            let viewport = cx
+                .debug_bounds(scroller)
+                .unwrap_or_else(|| panic!("missing debug selector `{scroller}`"));
+            let target = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing debug selector `{selector}`"));
+            let viewport_center = viewport.center();
+            let target_center = target.center();
+            let top = viewport.origin.y + px(4.);
+            let bottom = viewport.origin.y + viewport.size.height - px(4.);
+            if target_center.y >= top && target_center.y <= bottom {
+                return;
+            }
+            let delta_y = if target_center.y > bottom {
+                -180.
+            } else {
+                180.
+            };
+            cx.simulate_event(gpui::ScrollEvent {
+                position: viewport_center,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta_y))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        panic!("`{selector}` did not scroll into view within `{scroller}`");
+    }
+
+    fn leaked_selector(prefix: &str, index: usize) -> &'static str {
+        Box::leak(format!("{prefix}-{index}").into_boxed_str())
+    }
+
+    fn diff_line_selection(
+        diff: &FileDiffView,
+        kind: DiffLineKindView,
+        content: &str,
+    ) -> DiffLineSelection {
+        for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+            for (line_index, line) in hunk.lines.iter().enumerate() {
+                if line.kind == kind && line.content == content {
+                    return DiffLineSelection {
+                        hunk_index,
+                        line_index,
+                    };
+                }
+            }
+        }
+        panic!("line {kind:?} with content {content:?} was not found in the diff");
+    }
+
+    fn line_selector(selection: DiffLineSelection) -> &'static str {
+        Box::leak(
+            format!(
+                "select-line-{}-{}",
+                selection.hunk_index, selection.line_index
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    fn change_line_selections(diff: &FileDiffView) -> Vec<DiffLineSelection> {
+        let mut selections = Vec::new();
+        for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+            for (line_index, line) in hunk.lines.iter().enumerate() {
+                if matches!(
+                    line.kind,
+                    DiffLineKindView::Addition | DiffLineKindView::Deletion
+                ) {
+                    selections.push(DiffLineSelection {
+                        hunk_index,
+                        line_index,
+                    });
+                }
+            }
+        }
+        selections
+    }
+
+    /// Type a repository path into the GPUI editor and open it through the
+    /// keybinding on Enter. Returns the opened repository snapshot.
+    fn open_with_enter(
+        app: &Entity<DesktopApp>,
+        cx: &mut VisualTestContext,
+        repository: &Path,
+    ) -> RepositoryView {
+        let path = repository.to_string_lossy().into_owned();
+        click(cx, "repository-path-input");
+        cx.simulate_input(&path);
+
+        let typed_path = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        assert_eq!(typed_path, path, "typing must update the path model");
+
+        cx.simulate_keystrokes("enter");
+        assert_idle(app, cx);
+
+        let (view, error, working) = app_state(app, cx, |app| {
+            (app.repository.clone(), app.error.clone(), app.working)
+        });
+        assert!(error.is_none(), "repository open failed: {error:?}");
+        assert!(!working, "open should finish before the keystroke returns");
+        view.expect("Enter should open the repository")
+    }
+
+    fn assert_idle(app: &Entity<DesktopApp>, cx: &VisualTestContext) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            // GPUI tasks awaiting a Tokio JoinHandle are woken on the worker
+            // thread. Poll both executors until every real Git subprocess and
+            // every follow-up read has settled.
+            cx.run_until_parked();
+            let busy = app_state(app, cx, |app| {
+                (
+                    app.working,
+                    app.writing,
+                    app.branches_loading,
+                    app.history_loading,
+                    app.diff_loading,
+                )
+            });
+            if busy == (false, false, false, false, false) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for GPUI/Tokio work; still busy: {busy:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn commit_hints_reflect_the_guards_enforced_by_the_application() {
+        assert!(commit_hint(0, 0, false, false).contains("Stage files"));
+        assert!(commit_hint(2, 0, false, false).contains("2 staged"));
+        assert!(commit_hint(0, 1, false, false).contains("1 conflicted"));
+        assert!(commit_hint(0, 0, true, true).contains("cannot be amended"));
+        assert!(commit_hint(0, 0, true, false).contains("Rewriting"));
+    }
+
+    #[test]
+    fn short_oids_are_bounded_display_strings() {
+        assert_eq!(short_oid("0123456789abcdef"), "01234567");
+    }
+
+    #[test]
+    fn commit_range_selection_requires_one_non_merge_first_parent_chain() {
+        fn commit(oid: &str, parents: &[&str]) -> CommitSummaryView {
+            CommitSummaryView {
+                oid: oid.to_owned(),
+                parent_oids: parents.iter().map(|parent| (*parent).to_owned()).collect(),
+                author_name: "Test User".into(),
+                author_email: "test@example.invalid".into(),
+                authored_at: "2026-12-31T00:00:00+00:00".into(),
+                subject: oid.to_owned(),
+                body: String::new(),
+            }
+        }
+
+        let linear = vec![
+            commit("d", &["c"]),
+            commit("c", &["b"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+        ];
+        assert_eq!(
+            linear_commit_chain_between(&linear, "d", "b"),
+            Ok(Some(vec!["b".into(), "c".into(), "d".into()]))
+        );
+        assert_eq!(
+            linear_commit_chain_between(&linear, "b", "d"),
+            Ok(Some(vec!["b".into(), "c".into(), "d".into()])),
+            "endpoints can be shift-clicked in either order"
+        );
+        assert_eq!(
+            linear_commit_chain_between(&linear, "c", "c"),
+            Ok(Some(vec!["c".into()]))
+        );
+
+        let gap = vec![commit("d", &["c"]), commit("b", &["a"]), commit("a", &[])];
+        assert_eq!(linear_commit_chain_between(&gap, "d", "a"), Ok(None));
+
+        let merged = vec![
+            commit("d", &["c"]),
+            commit("c", &["b", "x"]),
+            commit("b", &["a"]),
+            commit("a", &[]),
+            commit("x", &["a"]),
+        ];
+        assert!(
+            matches!(
+                linear_commit_chain_between(&merged, "d", "b"),
+                Err(message) if message.contains("merge")
+            ),
+            "a range crossing a merge commit must be rejected"
+        );
+        assert!(
+            matches!(
+                linear_commit_chain_between(&merged, "d", "x"),
+                Err(message) if message.contains("merge")
+            ),
+            "a side-branch endpoint across a merge is not a valid range"
+        );
+
+        let side_by_side = vec![
+            commit("main", &["base"]),
+            commit("side", &["base"]),
+            commit("base", &[]),
+        ];
+        assert_eq!(
+            linear_commit_chain_between(&side_by_side, "main", "side"),
+            Ok(None),
+            "siblings are not on one ancestor chain"
+        );
+    }
+
+    #[gpui::test]
+    async fn path_enter_file_diff_stage_commit_and_amend(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let initial_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(
+            Path::new(&opened.root_path)
+                .file_name()
+                .and_then(|name| name.to_str()),
+            repository.path().file_name().and_then(|name| name.to_str())
+        );
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        assert_eq!(opened.branch.oid.as_deref(), Some(initial_oid.as_str()));
+        assert_eq!(opened.files.len(), 1);
+        assert_eq!(opened.files[0].path, "tracked.txt");
+        assert!(opened.files[0].unstaged);
+        assert!(!opened.files[0].staged);
+
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        assert!(branches.iter().any(|branch| branch.name == "main"));
+        let history = app_state(&app, cx, |app| app.history.clone());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].subject, "initial commit");
+        assert_eq!(history[0].oid, initial_oid);
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let unstaged_diff = app_state(&app, cx, |app| {
+            (app.diff.clone(), app.diff_staged, app.diff_error.clone())
+        });
+        assert!(
+            unstaged_diff.2.is_none(),
+            "diff error: {:?}",
+            unstaged_diff.2
+        );
+        assert_eq!(unstaged_diff.1, Some(false));
+        assert_eq!(
+            app_state(&app, cx, |app| { app.selected_file.clone() }),
+            Some("tracked.txt".to_owned())
+        );
+        let unstaged_diff = unstaged_diff.0.expect("diff snapshot");
+        assert!(!unstaged_diff.staged);
+        assert_eq!(unstaged_diff.added_lines, 1);
+        assert_eq!(unstaged_diff.removed_lines, 1);
+        assert!(
+            unstaged_diff
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == DiffLineKindView::Addition && line.content == "two")
+        );
+
+        let before_stage = app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        let staged = app_state(&app, cx, |app| {
+            (app.repository.clone(), app.diff.clone(), app.diff_staged)
+        });
+        let staged_view = staged.0.expect("staged view");
+        assert!(staged_view.revision > before_stage);
+        assert!(staged_view.files[0].staged);
+        assert!(!staged_view.files[0].unstaged);
+        assert_eq!(staged.2, Some(true));
+        let staged_diff = staged.1.expect("staged diff reload");
+        assert!(staged_diff.staged);
+        assert!(
+            staged_diff
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == DiffLineKindView::Addition && line.content == "two")
+        );
+
+        click(cx, "unstage-button-0");
+        assert_idle(&app, cx);
+        let unstaged = app_state(&app, cx, |app| app.repository.clone()).expect("unstaged view");
+        assert!(unstaged.revision > staged_view.revision);
+        assert!(unstaged.files[0].unstaged);
+        assert!(!unstaged.files[0].staged);
+
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        click(cx, "commit-message-input");
+        cx.simulate_input("Add tracked file");
+        // Git treats the first paragraph as the subject; a blank line starts
+        // the body. The GPUI editor inserts newlines through its Enter action.
+        cx.simulate_keystrokes("enter enter");
+        cx.simulate_input("body line");
+        let message = app.read_with(cx, |app, cx| app.message_value.read(cx).clone());
+        assert_eq!(message, "Add tracked file\n\nbody line");
+
+        click(cx, "commit-button");
+        assert_idle(&app, cx);
+        let committed = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+                app.message_value.clone(),
+            )
+        });
+        assert!(committed.0.is_none(), "commit failed: {:?}", committed.0);
+        assert!(committed.1.expect("view after commit").files.is_empty());
+        assert_eq!(committed.2.len(), 2);
+        assert_eq!(committed.2[0].subject, "Add tracked file");
+        assert!(committed.2[0].body.contains("body line"));
+        let message_after_commit = app.read_with(cx, |app, cx| app.message_value.read(cx).clone());
+        assert_eq!(message_after_commit, "");
+        assert!(!app_state(&app, cx, |app| app.amend));
+        let first_commit_oid = repository.head_oid();
+        assert_ne!(first_commit_oid, initial_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "2");
+
+        repository.write("tracked.txt", "three\n");
+        let before_refresh = app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let refreshed = app_state(&app, cx, |app| app.repository.clone()).expect("refreshed view");
+        assert!(refreshed.revision > before_refresh);
+        assert_eq!(refreshed.files.len(), 1);
+        assert!(refreshed.files[0].unstaged);
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        click(cx, "commit-message-input");
+        cx.simulate_input("Amend the tracked file");
+        click(cx, "amend-toggle");
+        assert!(app_state(&app, cx, |app| app.amend));
+        click(cx, "commit-button");
+        assert_idle(&app, cx);
+
+        let amended = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(amended.0.is_none(), "amend failed: {:?}", amended.0);
+        assert!(amended.1.expect("view after amend").files.is_empty());
+        assert_eq!(amended.2.len(), 2, "amend must replace, not add, a commit");
+        assert_eq!(amended.2[0].subject, "Amend the tracked file");
+        let amended_oid = repository.head_oid();
+        assert_ne!(amended_oid, first_commit_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "2");
+        assert!(!app_state(&app, cx, |app| app.amend));
+    }
+
+    #[gpui::test]
+    async fn branch_selection_and_staged_unstaged_diff_modes(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("history.txt", "main\n");
+        repository.commit("main commit");
+        repository.git(&["checkout", "-q", "-b", "feature"]);
+        repository.write("feature.txt", "feature\n");
+        repository.commit("feature commit");
+        repository.git(&["checkout", "-q", "main"]);
+        repository.write("both.txt", "base\n");
+        repository.commit("add both");
+        repository.write("both.txt", "staged\n");
+        repository.git(&["add", "both.txt"]);
+        repository.write("both.txt", "unstaged\n");
+
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        assert_eq!(opened.files.len(), 1);
+        assert!(opened.files[0].staged && opened.files[0].unstaged);
+        assert!(
+            app_state(&app, cx, |app| app
+                .history
+                .first()
+                .map(|commit| commit.subject.clone()))
+            .as_deref()
+                == Some("add both")
+        );
+
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature")
+            .expect("feature branch in list");
+        let feature_name = branches[feature_index].full_name.clone();
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_branch.clone()),
+            Some(feature_name)
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .history
+                .first()
+                .map(|commit| commit.subject.clone())),
+            Some("feature commit".to_owned())
+        );
+
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .history
+                .first()
+                .map(|commit| commit.subject.clone())),
+            Some("add both".to_owned())
+        );
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let unstaged = app_state(&app, cx, |app| {
+            (app.diff.clone(), app.diff_staged, app.diff_error.clone())
+        });
+        assert!(unstaged.2.is_none(), "diff error: {:?}", unstaged.2);
+        assert_eq!(unstaged.1, Some(false));
+        let unstaged = unstaged.0.expect("unstaged side diff");
+        assert!(!unstaged.staged);
+        assert!(
+            unstaged
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == DiffLineKindView::Addition && line.content == "unstaged")
+        );
+
+        click(cx, "diff-mode-staged");
+        assert_idle(&app, cx);
+        let staged = app_state(&app, cx, |app| {
+            (app.diff.clone(), app.diff_staged, app.diff_error.clone())
+        });
+        assert!(staged.2.is_none(), "diff error: {:?}", staged.2);
+        assert_eq!(staged.1, Some(true));
+        let staged = staged.0.expect("staged side diff");
+        assert!(staged.staged);
+        assert!(
+            staged
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == DiffLineKindView::Addition && line.content == "staged")
+        );
+        assert!(
+            !staged
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.content == "unstaged"),
+            "the staged diff must not render worktree-only content"
+        );
+
+        click(cx, "diff-mode-unstaged");
+        assert_idle(&app, cx);
+        assert_eq!(app_state(&app, cx, |app| app.diff_staged), Some(false));
+        assert!(
+            app_state(&app, cx, |app| app.diff.clone())
+                .expect("unstaged side restored")
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| {
+                    line.kind == DiffLineKindView::Addition && line.content == "unstaged"
+                })
+        );
+    }
+
+    #[gpui::test]
+    async fn path_editor_backspace_paste_and_enter(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let path = repository.path().to_string_lossy().into_owned();
+        let (app, cx) = add_app(cx);
+
+        click(cx, "repository-path-input");
+        cx.simulate_input("junk");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
+            "junk"
+        );
+
+        // Backspace is dispatched as a GPUI action through the shared key
+        // binding installed by `bind_text_keys`.
+        cx.simulate_keystrokes("backspace backspace backspace backspace");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
+            ""
+        );
+
+        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
+            path,
+            "Ctrl+V must paste through the GPUI clipboard bridge"
+        );
+
+        cx.simulate_keystrokes("enter");
+        assert_idle(&app, cx);
+        let (view, error) = app_state(&app, cx, |app| (app.repository.clone(), app.error.clone()));
+        assert!(error.is_none(), "pasted repository path failed: {error:?}");
+        assert!(
+            view.is_some(),
+            "Enter should open the pasted repository path"
+        );
+    }
+
+    #[gpui::test]
+    async fn focus_switch_between_editors_keeps_values_independent(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let path_text = repository.path().to_string_lossy().into_owned();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+
+        click(cx, "branch-name-input");
+        cx.simulate_input("focus-branch");
+        click(cx, "commit-message-input");
+        cx.simulate_input("focus message");
+        let first = app.read_with(cx, |app, cx| {
+            (
+                app.path_value.read(cx).clone(),
+                app.branch_name_value.read(cx).clone(),
+                app.message_value.read(cx).clone(),
+            )
+        });
+        assert_eq!(first.0, path_text);
+        assert_eq!(first.1, "focus-branch");
+        assert_eq!(first.2, "focus message");
+
+        // Switching focus back must direct Backspace and Enter to the newly
+        // focused editor only. The other editors keep their existing values.
+        click(cx, "branch-name-input");
+        cx.simulate_keystrokes("backspace");
+        let after_backspace = app.read_with(cx, |app, cx| {
+            (
+                app.branch_name_value.read(cx).clone(),
+                app.message_value.read(cx).clone(),
+            )
+        });
+        assert_eq!(after_backspace.0, "focus-branc");
+        assert_eq!(after_backspace.1, "focus message");
+
+        click(cx, "commit-message-input");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("second line");
+        click(cx, "repository-path-input");
+        cx.simulate_input("x");
+        let final_state = app.read_with(cx, |app, cx| {
+            (
+                app.path_value.read(cx).clone(),
+                app.branch_name_value.read(cx).clone(),
+                app.message_value.read(cx).clone(),
+            )
+        });
+        assert_eq!(final_state.0, format!("{path_text}x"));
+        assert_eq!(final_state.1, "focus-branc");
+        assert_eq!(final_state.2, "focus message\nsecond line");
+    }
+
+    #[gpui::test]
+    async fn clipboard_paste_multiline_commit_message_and_commit(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let initial_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        click(cx, "commit-message-input");
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "Subject from clipboard\r\n\r\nBody first\r\nBody second".to_owned(),
+        ));
+        cx.simulate_keystrokes("ctrl-v");
+
+        let pasted = app.read_with(cx, |app, cx| {
+            (
+                app.message_value.read(cx).clone(),
+                app.error.clone(),
+                app.working,
+            )
+        });
+        assert_eq!(
+            pasted.0, "Subject from clipboard\n\nBody first\nBody second",
+            "the multiline editor must normalize CRLF pasted through the clipboard"
+        );
+        assert!(pasted.1.is_none());
+        assert!(!pasted.2);
+
+        click(cx, "commit-button");
+        assert_idle(&app, cx);
+        let committed = app.read_with(cx, |app, cx| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+                app.message_value.read(cx).clone(),
+            )
+        });
+        assert!(committed.0.is_none(), "commit failed: {:?}", committed.0);
+        assert!(committed.1.expect("view after commit").files.is_empty());
+        assert_eq!(committed.2.len(), 2);
+        assert_eq!(committed.2[0].subject, "Subject from clipboard");
+        assert!(committed.2[0].body.contains("Body first"));
+        assert!(committed.2[0].body.contains("Body second"));
+        assert_eq!(committed.3, "");
+        assert_ne!(repository.head_oid(), initial_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "2");
+    }
+
+    #[gpui::test]
+    async fn discard_requires_confirmation_and_preserves_staged_content(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("tracked.txt", "base\n");
+        repository.commit("initial commit");
+        repository.write("tracked.txt", "staged\n");
+        repository.git(&["add", "tracked.txt"]);
+        repository.write("tracked.txt", "worktree\n");
+        repository.write("scratch.txt", "temporary\n");
+        let initial_oid = repository.head_oid();
+
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let revision = opened.revision;
+        let tracked_index = opened
+            .files
+            .iter()
+            .position(|file| file.path == "tracked.txt")
+            .expect("tracked file in view");
+        let tracked = &opened.files[tracked_index];
+        assert!(tracked.staged && tracked.unstaged);
+        assert!(opened.files.iter().any(|file| {
+            file.path == "scratch.txt" && file.kind == FileChangeKindView::Untracked
+        }));
+        let tracked_discard = leaked_selector("discard-button", tracked_index);
+
+        // The first click only opens a confirmation and never touches disk.
+        click(cx, tracked_discard);
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_discard.clone()),
+            Some("tracked.txt".to_owned())
+        );
+        assert!(
+            cx.debug_bounds("discard-confirmation").is_some(),
+            "the confirmation strip must be rendered"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree file"),
+            "worktree\n"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision),
+            revision,
+            "opening a confirmation is not a repository write"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.error.clone().map(|error| error.code)),
+            None
+        );
+
+        click(cx, "cancel-discard");
+        assert_eq!(app_state(&app, cx, |app| app.pending_discard.clone()), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree file"),
+            "worktree\n"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision),
+            revision
+        );
+
+        click(cx, tracked_discard);
+        click(cx, "confirm-discard");
+        assert_idle(&app, cx);
+        let state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_discard.clone(),
+            )
+        });
+        assert!(state.0.is_none(), "discard failed: {:?}", state.0);
+        assert_eq!(state.2, None);
+        let view = state.1.expect("view after discard");
+        assert!(view.revision > revision);
+        let tracked = view
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .expect("tracked file still present");
+        assert!(tracked.staged);
+        assert!(!tracked.unstaged);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt"))
+                .expect("read restored worktree file"),
+            "staged\n",
+            "discard restores the worktree from the index and keeps staged content"
+        );
+        assert_eq!(
+            repository.git(&["show", ":tracked.txt"]),
+            "staged",
+            "the staged index must not be modified"
+        );
+        assert_eq!(repository.head_oid(), initial_oid);
+
+        let tracked_index = view
+            .files
+            .iter()
+            .position(|file| file.path == "tracked.txt")
+            .expect("tracked file index");
+        assert_eq!(
+            cx.debug_bounds(leaked_selector("discard-button", tracked_index)),
+            None,
+            "a staged-only file must not offer a discard button"
+        );
+
+        let scratch_index = view
+            .files
+            .iter()
+            .position(|file| file.path == "scratch.txt")
+            .expect("untracked file index");
+        let revision_before_untracked_discard = view.revision;
+        click(cx, leaked_selector("discard-button", scratch_index));
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_discard.clone()),
+            Some("scratch.txt".to_owned())
+        );
+        click(cx, "confirm-discard");
+        assert_idle(&app, cx);
+        let state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_discard.clone(),
+            )
+        });
+        assert!(state.0.is_none(), "untracked discard failed: {:?}", state.0);
+        assert_eq!(state.2, None);
+        assert!(!repository.path().join("scratch.txt").exists());
+        let view = state.1.expect("view after deleting the untracked file");
+        assert!(view.revision > revision_before_untracked_discard);
+        assert_eq!(view.files.len(), 1);
+        assert!(view.files[0].staged && !view.files[0].unstaged);
+        assert_eq!(repository.head_oid(), initial_oid);
+    }
+
+    #[gpui::test]
+    async fn disabled_commit_and_empty_message_do_not_write_git(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let initial_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let revision = opened.revision;
+
+        click(cx, "commit-message-input");
+        cx.simulate_input("No staged changes");
+        // There are no staged files, so Commit is visually disabled. Clicking
+        // its rectangle must still be a no-op at the handler boundary.
+        click(cx, "commit-button");
+        let disabled_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.as_ref().unwrap().revision,
+                app.history.len(),
+                app.working,
+                app.writing,
+            )
+        });
+        assert_eq!(disabled_state.0.map(|error| error.code), None);
+        assert_eq!(disabled_state.1, revision);
+        assert_eq!(disabled_state.2, 1);
+        assert!(!disabled_state.3 && !disabled_state.4);
+        assert_eq!(repository.head_oid(), initial_oid);
+
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        let revision_after_stage =
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
+        assert!(revision_after_stage > revision);
+
+        // Clear the existing text with the keyboard, then submit only spaces.
+        click(cx, "commit-message-input");
+        cx.simulate_keystrokes(&"backspace ".repeat("No staged changes".len()));
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            ""
+        );
+        cx.simulate_input("   ");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            "   "
+        );
+        click(cx, "commit-button");
+        let empty_message_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.as_ref().unwrap().revision,
+                app.history.len(),
+                app.working,
+            )
+        });
+        assert_eq!(
+            empty_message_state.0.map(|error| error.code),
+            Some("invalid_input".to_owned())
+        );
+        assert_eq!(
+            empty_message_state.1, revision_after_stage,
+            "local validation must not publish a new snapshot"
+        );
+        assert_eq!(empty_message_state.2, 1);
+        assert!(!empty_message_state.3);
+        assert_eq!(repository.head_oid(), initial_oid);
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "tracked.txt"]),
+            "M  tracked.txt"
+        );
+    }
+
+    #[gpui::test]
+    async fn branch_create_switch_and_delete_via_gpui(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("tracked.txt", "one\n");
+        repository.commit("initial commit");
+        let initial_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let revision = opened.revision;
+
+        click(cx, "branch-name-input");
+        cx.simulate_input("feature/gpui-branch");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
+            "feature/gpui-branch"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_idle(&app, cx);
+
+        let created_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.branch_name_value.clone(),
+                app.selected_branch.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            created_state.0.is_none(),
+            "branch creation failed: {:?}",
+            created_state.0
+        );
+        let created = created_state.1.expect("repository after branch creation");
+        assert_eq!(created.branch.head.as_deref(), Some("feature/gpui-branch"));
+        assert!(created.revision > revision);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
+            "",
+            "a successful branch creation clears its input"
+        );
+        assert_eq!(created_state.3, None);
+        assert_eq!(created_state.4.len(), 1);
+        assert_eq!(
+            repository.git(&["branch", "--show-current"]),
+            "feature/gpui-branch"
+        );
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        assert!(
+            branches
+                .iter()
+                .any(|branch| { branch.name == "feature/gpui-branch" && branch.is_head })
+        );
+
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_branch.clone()),
+            Some("refs/heads/main".to_owned())
+        );
+        click(cx, "checkout-branch");
+        assert_idle(&app, cx);
+        let switched_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_branch.clone(),
+            )
+        });
+        assert!(
+            switched_state.0.is_none(),
+            "checkout failed: {:?}",
+            switched_state.0
+        );
+        let switched = switched_state.1.expect("repository after branch switch");
+        assert_eq!(switched.branch.head.as_deref(), Some("main"));
+        assert!(switched.revision > created.revision);
+        assert_eq!(switched_state.2, None);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "main");
+        assert_eq!(
+            repository.git(&["rev-parse", "HEAD"]),
+            initial_oid,
+            "switching to a branch at the same commit keeps HEAD content"
+        );
+
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/gpui-branch")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_branch.clone()),
+            Some("refs/heads/feature/gpui-branch".to_owned())
+        );
+        click(cx, "delete-branch");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_delete_branch.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(pending.0, Some("refs/heads/feature/gpui-branch".to_owned()));
+        assert_eq!(pending.1, switched.revision);
+        assert!(
+            cx.debug_bounds("branch-delete-confirmation").is_some(),
+            "the branch delete confirmation must be rendered"
+        );
+        assert_eq!(
+            repository.git(&["branch", "--list", "feature/gpui-branch"]),
+            "feature/gpui-branch",
+            "the first click must not delete the branch"
+        );
+
+        click(cx, "cancel-delete-branch");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_delete_branch.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, switched.revision);
+        assert_eq!(
+            repository.git(&["branch", "--list", "feature/gpui-branch"]),
+            "feature/gpui-branch"
+        );
+
+        click(cx, "delete-branch");
+        click(cx, "confirm-delete-branch");
+        assert_idle(&app, cx);
+        let deleted_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_branch.clone(),
+                app.pending_delete_branch.clone(),
+                app.branches.clone(),
+            )
+        });
+        assert!(
+            deleted_state.0.is_none(),
+            "branch deletion failed: {:?}",
+            deleted_state.0
+        );
+        let deleted = deleted_state.1.expect("repository after branch deletion");
+        assert_eq!(deleted.branch.head.as_deref(), Some("main"));
+        assert!(deleted.revision > switched.revision);
+        assert_eq!(deleted_state.2, None);
+        assert_eq!(deleted_state.3, None);
+        assert!(
+            !deleted_state
+                .4
+                .iter()
+                .any(|branch| branch.name == "feature/gpui-branch")
+        );
+        assert_eq!(
+            repository.git(&["branch", "--list", "feature/gpui-branch"]),
+            ""
+        );
+        assert_eq!(repository.git(&["branch", "--show-current"]), "main");
+    }
+
+    #[gpui::test]
+    async fn merge_conflict_resolve_and_continue_via_gpui(cx: &mut TestAppContext) {
+        let repository = conflicted_merge_fixture();
+        let main_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.operation, None);
+
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+
+        let failed_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_discard.clone(),
+            )
+        });
+        let error = failed_state
+            .0
+            .expect("a conflicting merge must report the Git failure");
+        assert_eq!(error.code, "git_command_failed");
+        let conflicted = failed_state
+            .1
+            .expect("repository stays visible after the conflicting merge");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        assert_eq!(conflicted.branch.head.as_deref(), Some("main"));
+        assert!(
+            conflicted
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert_eq!(repository.head_oid(), main_oid);
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("continue-merge-button").is_some());
+        assert!(cx.debug_bounds("resolve-button-0").is_some());
+        let conflicted_revision = conflicted.revision;
+
+        // Continue is visually disabled while conflicts remain and the click
+        // must be a no-op, not a second Git command.
+        click(cx, "continue-merge-button");
+        let unchanged = app_state(&app, cx, |app| {
+            (
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+                app.error.as_ref().map(|error| error.code.clone()),
+            )
+        });
+        assert_eq!(unchanged.0, conflicted_revision);
+        assert_eq!(unchanged.1, Some(RepositoryOperationView::Merge));
+        assert_eq!(unchanged.2, Some("git_command_failed".to_owned()));
+        assert_eq!(repository.head_oid(), main_oid);
+
+        // Edit the working tree outside the app, then explicitly mark the file
+        // resolved. This stages it but must not commit the merge yet.
+        repository.write("conflict.txt", "resolved\n");
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_file.clone(),
+            )
+        });
+        assert!(
+            resolved_state.0.is_none(),
+            "mark resolved failed: {:?}",
+            resolved_state.0
+        );
+        let resolved = resolved_state.1.expect("repository after marking resolved");
+        assert_eq!(resolved.operation, Some(RepositoryOperationView::Merge));
+        assert_eq!(resolved.branch.head.as_deref(), Some("main"));
+        assert!(resolved.files.iter().all(|file| !file.conflicted));
+        assert!(
+            resolved
+                .files
+                .iter()
+                .any(|file| { file.path == "conflict.txt" && file.staged })
+        );
+        assert!(resolved.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), main_oid);
+        assert!(cx.debug_bounds("continue-merge-button").is_some());
+
+        click(cx, "continue-merge-button");
+        assert_idle(&app, cx);
+        let merged_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            merged_state.0.is_none(),
+            "continue merge failed: {:?}",
+            merged_state.0
+        );
+        let merged = merged_state.1.expect("repository after continuing merge");
+        assert_eq!(merged.operation, None);
+        assert!(merged.files.is_empty());
+        assert_eq!(merged.branch.head.as_deref(), Some("main"));
+        assert!(merged.revision > resolved.revision);
+        assert_eq!(
+            merged_state.2[0].parent_oids.len(),
+            2,
+            "continue must produce a merge commit"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt")).expect("read merged file"),
+            "resolved\n"
+        );
+        assert_ne!(repository.head_oid(), main_oid);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn conflict_details_show_stages_and_marker_warning_via_gpui(cx: &mut TestAppContext) {
+        let repository = conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "conflict.txt" && file.conflicted)
+            .expect("conflicted file in view");
+
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+        let details_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.diff.clone(),
+                app.conflict.clone(),
+                app.diff_error.clone(),
+                app.selected_file.clone(),
+            )
+        });
+        assert_eq!(
+            details_state.0.as_ref().map(|error| error.code.clone()),
+            Some("git_command_failed".to_owned()),
+            "the failed merge error remains until the user refreshes; opening the conflict details must not clear it"
+        );
+        assert!(
+            details_state.1.is_none(),
+            "conflicted files must use the conflict view, not a unified diff"
+        );
+        assert!(details_state.3.is_none(), "{:?}", details_state.3);
+        assert_eq!(
+            details_state.4,
+            Some("conflict.txt".to_owned()),
+            "selection must stay on the conflicted file"
+        );
+        let details = details_state.2.expect("conflict details snapshot");
+        assert_eq!(details.path, "conflict.txt");
+        assert_eq!(
+            details
+                .stages
+                .iter()
+                .map(|stage| stage.stage)
+                .collect::<Vec<_>>(),
+            vec![
+                ConflictStageViewKind::Base,
+                ConflictStageViewKind::Ours,
+                ConflictStageViewKind::Theirs
+            ]
+        );
+        assert_eq!(details.stages[0].text.as_deref(), Some("base\n"));
+        assert_eq!(details.stages[1].text.as_deref(), Some("main\n"));
+        assert_eq!(details.stages[2].text.as_deref(), Some("feature\n"));
+        assert!(details.worktree_present);
+        assert!(
+            details.worktree_has_conflict_markers,
+            "the conflict view must warn that the worktree still has markers"
+        );
+        assert!(cx.debug_bounds("conflict-details").is_some());
+        assert!(cx.debug_bounds("conflict-stage-base").is_some());
+        assert!(cx.debug_bounds("conflict-stage-ours").is_some());
+        assert!(cx.debug_bounds("conflict-stage-theirs").is_some());
+        assert!(cx.debug_bounds("diff-scroll").is_none());
+
+        // Edit the working tree outside the app. A refresh reloads the same
+        // selected conflict file and clears the advisory marker warning.
+        repository.write("conflict.txt", "resolved\n");
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let refreshed_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+            )
+        });
+        assert!(refreshed_state.0.is_none());
+        let refreshed_view = refreshed_state.1.expect("repository after refresh");
+        assert_eq!(
+            refreshed_view.operation,
+            Some(RepositoryOperationView::Merge)
+        );
+        assert!(
+            refreshed_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted),
+            "editing alone must not resolve the conflict; Mark resolved is still required"
+        );
+        let refreshed_details = refreshed_state.2.expect("refreshed conflict details");
+        assert!(refreshed_details.worktree_present);
+        assert!(
+            !refreshed_details.worktree_has_conflict_markers,
+            "the refreshed hint should no longer see markers"
+        );
+        assert_eq!(refreshed_details.stages, details.stages);
+        assert!(cx.debug_bounds("conflict-details").is_some());
+
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(resolved_state.0.is_none());
+        let resolved_view = resolved_state.1.expect("repository after Mark resolved");
+        assert_eq!(
+            resolved_view.operation,
+            Some(RepositoryOperationView::Merge),
+            "Mark resolved stages the content without completing the merge"
+        );
+        assert!(resolved_view.files.iter().all(|file| !file.conflicted));
+        assert!(
+            resolved_state.2.is_none(),
+            "the conflict panel must disappear after the file is marked resolved"
+        );
+        assert!(
+            resolved_state.3.is_some(),
+            "the regular staged diff should load for the now-resolved file"
+        );
+        assert_eq!(resolved_state.4, Some(true));
+        assert!(cx.debug_bounds("conflict-details").is_none());
+        assert!(cx.debug_bounds("continue-merge-button").is_some());
+    }
+
+    #[gpui::test]
+    async fn merge_abort_requires_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = conflicted_merge_fixture();
+        let main_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        let conflicted_revision = conflicted.revision;
+
+        click(cx, "abort-merge-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationControl::Abort(
+                RepositoryOperationView::Merge
+            ))
+        );
+        assert_eq!(pending.1, conflicted_revision);
+        assert_eq!(pending.2, Some(RepositoryOperationView::Merge));
+        assert!(cx.debug_bounds("confirm-abort-merge").is_some());
+
+        click(cx, "cancel-abort-merge");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, conflicted_revision);
+        assert_eq!(cancelled.2, Some(RepositoryOperationView::Merge));
+        assert!(cx.debug_bounds("abort-merge-button").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+
+        click(cx, "abort-merge-button");
+        click(cx, "confirm-abort-merge");
+        assert_idle(&app, cx);
+        let aborted_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_operation_control,
+            )
+        });
+        assert!(
+            aborted_state.0.is_none(),
+            "abort merge failed: {:?}",
+            aborted_state.0
+        );
+        assert_eq!(aborted_state.2, None);
+        let aborted = aborted_state.1.expect("repository after aborting merge");
+        assert_eq!(aborted.operation, None);
+        assert!(aborted.files.is_empty());
+        assert_eq!(aborted.branch.head.as_deref(), Some("main"));
+        assert!(aborted.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), main_oid);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt")).expect("read restored file"),
+            "main\n"
+        );
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn rebase_conflict_resolve_and_continue_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_conflict_fixture();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let original_feature_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.operation, Some(RepositoryOperationView::Rebase));
+        assert!(
+            opened
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        let conflicted_revision = opened.revision;
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        assert!(cx.debug_bounds("abort-rebase-button").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+
+        // Continue is visually disabled while conflicts remain and must not
+        // invoke Git or refresh the revision.
+        click(cx, "continue-rebase-button");
+        let unchanged = app_state(&app, cx, |app| {
+            (
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+                app.error.clone(),
+            )
+        });
+        assert_eq!(unchanged.0, conflicted_revision);
+        assert_eq!(unchanged.1, Some(RepositoryOperationView::Rebase));
+        assert!(unchanged.2.is_none());
+
+        repository.write("conflict.txt", "resolved first\n");
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let first_resolved_state =
+            app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            first_resolved_state.0.is_none(),
+            "mark resolved failed: {:?}",
+            first_resolved_state.0
+        );
+        let first_resolved = first_resolved_state
+            .1
+            .expect("repository after marking the first rebase conflict resolved");
+        assert_eq!(
+            first_resolved.operation,
+            Some(RepositoryOperationView::Rebase)
+        );
+        assert!(first_resolved.files.iter().all(|file| !file.conflicted));
+        assert!(
+            first_resolved
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.staged)
+        );
+        assert!(first_resolved.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), main_oid);
+
+        // The normal commit button is still rendered but must be a no-op while
+        // a rebase owns the commit flow.
+        click(cx, "commit-button");
+        let after_commit_click = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.as_ref().unwrap().revision,
+                app.working,
+            )
+        });
+        assert!(after_commit_click.0.is_none());
+        assert_eq!(after_commit_click.1, first_resolved.revision);
+        assert!(!after_commit_click.2);
+        assert_eq!(repository.head_oid(), main_oid);
+
+        // The first Continue commits the first resolved feature commit and
+        // advances to the next conflict in the same rebase.
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let next_state = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        let next_error = next_state
+            .0
+            .expect("the second rebase commit should report another conflict");
+        assert_eq!(next_error.code, "git_command_failed");
+        let second_conflict = next_state
+            .1
+            .expect("repository after the next rebase conflict");
+        assert_eq!(
+            second_conflict.operation,
+            Some(RepositoryOperationView::Rebase)
+        );
+        assert!(
+            second_conflict
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert!(second_conflict.revision > first_resolved.revision);
+        assert_ne!(repository.head_oid(), main_oid);
+        assert!(cx.debug_bounds("resolve-button-0").is_some());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+
+        repository.write("conflict.txt", "resolved second\n");
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let second_resolved_state =
+            app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            second_resolved_state.0.is_none(),
+            "second mark resolved failed: {:?}",
+            second_resolved_state.0
+        );
+        let second_resolved = second_resolved_state
+            .1
+            .expect("repository after marking the second rebase conflict resolved");
+        assert_eq!(
+            second_resolved.operation,
+            Some(RepositoryOperationView::Rebase)
+        );
+        assert!(second_resolved.files.iter().all(|file| !file.conflicted));
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let finished_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            finished_state.0.is_none(),
+            "finishing the rebase failed: {:?}",
+            finished_state.0
+        );
+        let finished = finished_state.1.expect("repository after the rebase");
+        assert_eq!(finished.operation, None);
+        assert!(finished.files.is_empty());
+        assert_eq!(finished.branch.head.as_deref(), Some("feature"));
+        assert!(!finished.branch.detached);
+        assert!(finished.revision > second_resolved.revision);
+        assert_eq!(finished_state.2[0].subject, "feature two");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read the rebased file"),
+            "resolved second\n"
+        );
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(repository.git(&["rev-parse", "HEAD~2"]), main_oid);
+        assert_ne!(
+            repository.git(&["rev-parse", "refs/heads/feature"]),
+            original_feature_oid
+        );
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn cherry_pick_conflict_resolve_and_continue_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_conflict_fixture();
+        let main_oid = repository.head_oid();
+        let feature_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.operation, Some(RepositoryOperationView::CherryPick));
+        assert!(
+            opened
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        let conflicted_revision = opened.revision;
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("continue-cherry-pick-button").is_some());
+        assert!(cx.debug_bounds("abort-cherry-pick-button").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+
+        repository.write("conflict.txt", "resolved pick\n");
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved_state = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            resolved_state.0.is_none(),
+            "mark resolved failed: {:?}",
+            resolved_state.0
+        );
+        let resolved = resolved_state.1.expect("repository after resolution");
+        assert_eq!(
+            resolved.operation,
+            Some(RepositoryOperationView::CherryPick)
+        );
+        assert!(resolved.files.iter().all(|file| !file.conflicted));
+        assert!(resolved.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), main_oid);
+
+        click(cx, "continue-cherry-pick-button");
+        assert_idle(&app, cx);
+        let completed_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            completed_state.0.is_none(),
+            "continue cherry-pick failed: {:?}",
+            completed_state.0
+        );
+        let completed = completed_state.1.expect("repository after cherry-pick");
+        assert_eq!(completed.operation, None);
+        assert!(completed.files.is_empty());
+        assert_eq!(completed.branch.head.as_deref(), Some("main"));
+        assert!(completed.revision > resolved.revision);
+        assert_eq!(completed_state.2[0].subject, "picked change");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read the cherry-picked file"),
+            "resolved pick\n"
+        );
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), main_oid);
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/feature"]),
+            feature_oid
+        );
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn revert_conflict_resolve_and_continue_via_gpui(cx: &mut TestAppContext) {
+        let repository = revert_conflict_fixture();
+        let head_before = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.operation, Some(RepositoryOperationView::Revert));
+        assert!(
+            opened
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        let conflicted_revision = opened.revision;
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("continue-revert-button").is_some());
+        assert!(cx.debug_bounds("abort-revert-button").is_some());
+        assert_eq!(repository.head_oid(), head_before);
+
+        repository.write("conflict.txt", "resolved revert\n");
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved_state = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            resolved_state.0.is_none(),
+            "mark resolved failed: {:?}",
+            resolved_state.0
+        );
+        let resolved = resolved_state.1.expect("repository after resolution");
+        assert_eq!(resolved.operation, Some(RepositoryOperationView::Revert));
+        assert!(resolved.files.iter().all(|file| !file.conflicted));
+        assert!(resolved.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), head_before);
+
+        click(cx, "continue-revert-button");
+        assert_idle(&app, cx);
+        let completed_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            completed_state.0.is_none(),
+            "continue revert failed: {:?}",
+            completed_state.0
+        );
+        let completed = completed_state.1.expect("repository after revert");
+        assert_eq!(completed.operation, None);
+        assert!(completed.files.is_empty());
+        assert_eq!(completed.branch.head.as_deref(), Some("main"));
+        assert!(completed.revision > resolved.revision);
+        assert_eq!(completed_state.2[0].subject, "Revert \"to revert\"");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read the reverted file"),
+            "resolved revert\n"
+        );
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), head_before);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn rebase_abort_requires_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_conflict_fixture();
+        let original_feature_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Rebase));
+        let conflicted_revision = conflicted.revision;
+        let head_at_conflict = repository.head_oid();
+
+        click(cx, "abort-rebase-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationControl::Abort(
+                RepositoryOperationView::Rebase
+            ))
+        );
+        assert_eq!(pending.1, conflicted_revision);
+        assert_eq!(pending.2, Some(RepositoryOperationView::Rebase));
+        assert!(cx.debug_bounds("confirm-abort-rebase").is_some());
+
+        click(cx, "cancel-abort-rebase");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, conflicted_revision);
+        assert_eq!(cancelled.2, Some(RepositoryOperationView::Rebase));
+        assert!(cx.debug_bounds("abort-rebase-button").is_some());
+        assert_eq!(repository.head_oid(), head_at_conflict);
+
+        click(cx, "abort-rebase-button");
+        click(cx, "confirm-abort-rebase");
+        assert_idle(&app, cx);
+        let aborted_state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_operation_control,
+            )
+        });
+        assert!(
+            aborted_state.0.is_none(),
+            "abort rebase failed: {:?}",
+            aborted_state.0
+        );
+        assert_eq!(aborted_state.2, None);
+        let aborted = aborted_state.1.expect("repository after aborting rebase");
+        assert_eq!(aborted.operation, None);
+        assert!(aborted.files.is_empty());
+        assert_eq!(aborted.branch.head.as_deref(), Some("feature"));
+        assert!(!aborted.branch.detached);
+        assert!(aborted.revision > conflicted_revision);
+        assert_eq!(repository.head_oid(), original_feature_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read the restored feature file"),
+            "feature two\n"
+        );
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn rebase_start_requires_confirmation_and_completes_via_gpui(cx: &mut TestAppContext) {
+        let repository = clean_rebase_ui_fixture();
+        let initial_head = repository.head_oid();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("topic"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        let main_full_name = branches[main_index].full_name.clone();
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        let selected = app_state(&app, cx, |app| {
+            (
+                app.selected_branch.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(selected.0, Some(main_full_name.clone()));
+        assert_eq!(selected.1, opened.revision);
+        assert!(cx.debug_bounds("rebase-branch-action").is_some());
+        assert!(cx.debug_bounds("rebase-branch-button").is_some());
+
+        click(cx, "rebase-branch-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationStart::Rebase {
+                branch_full_name: main_full_name.clone(),
+                empty_mode: RebaseEmptyMode::Drop,
+            })
+        );
+        assert_eq!(pending.1, opened.revision);
+        assert!(cx.debug_bounds("start-operation-confirmation").is_some());
+        assert!(cx.debug_bounds("confirm-start-operation").is_some());
+        assert!(cx.debug_bounds("cancel-start-operation").is_some());
+        assert_eq!(
+            repository.head_oid(),
+            initial_head,
+            "requesting confirmation must not run Git"
+        );
+
+        click(cx, "cancel-start-operation");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, opened.revision);
+        assert_eq!(repository.head_oid(), initial_head);
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert!(cx.debug_bounds("rebase-branch-button").is_some());
+
+        click(cx, "rebase-branch-button");
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let finished = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_branch.clone(),
+                app.pending_operation_start.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(
+            finished.0.is_none(),
+            "rebase start failed: {:?}",
+            finished.0
+        );
+        assert_eq!(finished.3, None);
+        let view = finished.1.expect("repository after rebase start");
+        assert_eq!(view.operation, None);
+        assert!(view.files.is_empty());
+        assert_eq!(view.branch.head.as_deref(), Some("topic"));
+        assert!(!view.branch.detached);
+        assert!(view.revision > opened.revision);
+        assert_eq!(finished.2, None);
+        assert_eq!(finished.4[0].subject, "topic work");
+        assert_eq!(finished.4[0].parent_oids, vec![main_oid.clone()]);
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), main_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "3");
+        assert_eq!(repository.git(&["branch", "--show-current"]), "topic");
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn cherry_pick_selected_commit_requires_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_ui_fixture();
+        let source_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let main_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        let history = app_state(&app, cx, |app| app.history.clone());
+        let commit_index = history
+            .iter()
+            .position(|commit| commit.oid == source_oid)
+            .expect("feature commit in the selected branch history");
+        click(cx, leaked_selector("commit-row", commit_index));
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_commit.clone()),
+            Some(source_oid.clone())
+        );
+        assert!(cx.debug_bounds("commit-actions").is_some());
+        assert!(cx.debug_bounds("cherry-pick-commit-button").is_some());
+        assert!(cx.debug_bounds("revert-commit-button").is_some());
+
+        click(cx, "cherry-pick-commit-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationStart::CherryPick {
+                commit_oid: source_oid.clone(),
+                allow_empty: false,
+            })
+        );
+        assert_eq!(pending.1, opened.revision);
+        assert!(cx.debug_bounds("start-operation-confirmation").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let finished = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+                app.pending_operation_start.clone(),
+                app.selected_commit.clone(),
+            )
+        });
+        assert!(
+            finished.0.is_none(),
+            "cherry-pick start failed: {:?}",
+            finished.0
+        );
+        assert_eq!(finished.3, None);
+        assert_eq!(finished.4, None);
+        let view = finished.1.expect("repository after cherry-pick");
+        assert_eq!(view.operation, None);
+        assert!(view.files.is_empty());
+        assert_eq!(view.branch.head.as_deref(), Some("main"));
+        assert!(view.revision > opened.revision);
+        assert_eq!(finished.2[0].subject, "feature work");
+        assert_eq!(finished.2[0].parent_oids, vec![main_oid.clone()]);
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), main_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "3");
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/feature"]),
+            source_oid
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("feature.txt"))
+                .expect("read cherry-picked file"),
+            "feature work\n"
+        );
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn revert_selected_commit_requires_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = revert_ui_fixture();
+        let target_oid = repository.git(&["rev-parse", "HEAD^"]);
+        let head_before = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let history = app_state(&app, cx, |app| app.history.clone());
+        let commit_index = history
+            .iter()
+            .position(|commit| commit.oid == target_oid)
+            .expect("older commit in history");
+        click(cx, leaked_selector("commit-row", commit_index));
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_commit.clone()),
+            Some(target_oid.clone())
+        );
+        assert!(cx.debug_bounds("revert-commit-button").is_some());
+
+        click(cx, "revert-commit-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationStart::Revert {
+                commit_oid: target_oid.clone()
+            })
+        );
+        assert_eq!(pending.1, opened.revision);
+        assert!(cx.debug_bounds("start-operation-confirmation").is_some());
+        assert_eq!(repository.head_oid(), head_before);
+
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let finished = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+                app.pending_operation_start.clone(),
+                app.selected_commit.clone(),
+            )
+        });
+        assert!(
+            finished.0.is_none(),
+            "revert start failed: {:?}",
+            finished.0
+        );
+        assert_eq!(finished.3, None);
+        assert_eq!(finished.4, None);
+        let view = finished.1.expect("repository after revert");
+        assert_eq!(view.operation, None);
+        assert!(view.files.is_empty());
+        assert_eq!(view.branch.head.as_deref(), Some("main"));
+        assert!(view.revision > opened.revision);
+        assert_eq!(finished.2[0].subject, "Revert \"add feature\"");
+        assert_eq!(finished.2[0].parent_oids, vec![head_before.clone()]);
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), head_before);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        assert!(!repository.path().join("feature.txt").exists());
+        assert!(repository.path().join("later.txt").exists());
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn conflict_combined_diff_mode_via_gpui(cx: &mut TestAppContext) {
+        let repository = conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "conflict.txt" && file.conflicted)
+            .expect("conflicted file in view");
+
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+        let stage_state = app_state(&app, cx, |app| {
+            (
+                app.conflict.clone(),
+                app.conflict_show_combined_diff,
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert!(!stage_state.1, "Stages is the default conflict view");
+        let details = stage_state.0.expect("conflict details");
+        assert!(!details.combined_diff.is_binary);
+        assert!(!details.combined_diff.unmerged_path);
+        assert_eq!(details.combined_diff.hunks.len(), 1);
+        assert_eq!(
+            details.combined_diff.hunks[0].header,
+            "@@@ -1,1 -1,1 +1,5 @@@"
+        );
+        assert!(
+            details.combined_diff.hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.prefix == "++" && line.content == "<<<<<<< HEAD")
+        );
+        assert!(cx.debug_bounds("conflict-mode-stages").is_some());
+        assert!(cx.debug_bounds("conflict-mode-combined").is_some());
+        assert!(cx.debug_bounds("conflict-stage-base").is_some());
+        assert!(cx.debug_bounds("combined-diff").is_none());
+
+        let revision = stage_state.2;
+        click(cx, "conflict-mode-combined");
+        let combined_state = app_state(&app, cx, |app| {
+            (
+                app.conflict_show_combined_diff,
+                app.conflict.clone(),
+                app.repository.as_ref().unwrap().revision,
+                app.working,
+                app.error.clone(),
+            )
+        });
+        assert!(combined_state.0);
+        assert_eq!(combined_state.1, Some(details));
+        assert_eq!(
+            combined_state.2, revision,
+            "switching conflict views must not run Git or publish a snapshot"
+        );
+        assert!(!combined_state.3);
+        assert_eq!(
+            combined_state.4.as_ref().map(|error| error.code.clone()),
+            Some("git_command_failed".to_owned()),
+            "switching views must leave the failed-merge error untouched"
+        );
+        assert!(cx.debug_bounds("combined-diff").is_some());
+        assert!(cx.debug_bounds("conflict-stage-base").is_none());
+
+        click(cx, "conflict-mode-stages");
+        let stages_state = app_state(&app, cx, |app| {
+            (
+                app.conflict_show_combined_diff,
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert!(!stages_state.0);
+        assert_eq!(stages_state.1, revision);
+        assert!(cx.debug_bounds("conflict-stage-base").is_some());
+        assert!(cx.debug_bounds("combined-diff").is_none());
+    }
+
+    #[gpui::test]
+    async fn take_conflict_sides_require_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "conflict.txt" && file.conflicted)
+            .expect("conflicted file in view");
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+
+        let initial_state = app_state(&app, cx, |app| {
+            (
+                app.repository.as_ref().unwrap().revision,
+                app.conflict.clone(),
+                app.pending_conflict_side.clone(),
+            )
+        });
+        let initial_revision = initial_state.0;
+        let initial_details = initial_state.1.expect("conflict details");
+        assert_eq!(initial_state.2, None);
+        assert!(initial_details.worktree_has_conflict_markers);
+        assert!(cx.debug_bounds("conflict-side-actions").is_some());
+        assert!(cx.debug_bounds("take-ours-button").is_some());
+        assert!(cx.debug_bounds("take-theirs-button").is_some());
+        assert!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read initial conflict")
+                .contains("<<<<<<<")
+        );
+
+        click(cx, "take-ours-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_conflict_side.clone(),
+                app.repository.as_ref().unwrap().revision,
+                app.pending_operation_start.clone(),
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingConflictSide {
+                path: "conflict.txt".into(),
+                stage: ConflictStageViewKind::Ours,
+            })
+        );
+        assert_eq!(pending.1, initial_revision);
+        assert_eq!(pending.2, None);
+        assert!(cx.debug_bounds("take-conflict-side-confirmation").is_some());
+        assert!(cx.debug_bounds("confirm-take-conflict-side").is_some());
+        assert!(cx.debug_bounds("cancel-take-conflict-side").is_some());
+        assert!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict while confirmation is open")
+                .contains("<<<<<<<"),
+            "opening the confirmation must not change the worktree"
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+
+        click(cx, "cancel-take-conflict-side");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_conflict_side.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, initial_revision);
+        assert_eq!(cx.debug_bounds("take-conflict-side-confirmation"), None);
+        assert!(cx.debug_bounds("take-ours-button").is_some());
+        assert!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict after cancel")
+                .contains("<<<<<<<")
+        );
+
+        click(cx, "take-ours-button");
+        click(cx, "confirm-take-conflict-side");
+        assert_idle(&app, cx);
+        let after_ours = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+                app.pending_conflict_side.clone(),
+            )
+        });
+        assert!(
+            after_ours.0.is_none(),
+            "take ours failed: {:?}",
+            after_ours.0
+        );
+        assert_eq!(after_ours.3, None);
+        let ours_view = after_ours.1.expect("repository after taking ours");
+        assert_eq!(
+            ours_view.operation,
+            Some(RepositoryOperationView::Merge),
+            "taking a side must not complete the merge"
+        );
+        assert!(
+            ours_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted),
+            "the index must still be unmerged for Mark resolved"
+        );
+        assert!(ours_view.revision > initial_revision);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after taking ours"),
+            "main\n"
+        );
+        let ours_details = after_ours.2.expect("conflict details after taking ours");
+        assert_eq!(ours_details.stages.len(), 3);
+        assert!(!ours_details.worktree_has_conflict_markers);
+        assert!(cx.debug_bounds("conflict-side-actions").is_some());
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+
+        click(cx, "take-theirs-button");
+        let theirs_pending = app_state(&app, cx, |app| app.pending_conflict_side.clone());
+        assert_eq!(
+            theirs_pending,
+            Some(PendingConflictSide {
+                path: "conflict.txt".into(),
+                stage: ConflictStageViewKind::Theirs,
+            })
+        );
+        click(cx, "confirm-take-conflict-side");
+        assert_idle(&app, cx);
+        let after_theirs = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+            )
+        });
+        assert!(
+            after_theirs.0.is_none(),
+            "take theirs failed: {:?}",
+            after_theirs.0
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after taking theirs"),
+            "feature\n"
+        );
+        let theirs_view = after_theirs.1.expect("repository after taking theirs");
+        assert_eq!(theirs_view.operation, Some(RepositoryOperationView::Merge));
+        assert!(
+            theirs_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert!(!after_theirs.2.unwrap().worktree_has_conflict_markers);
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(resolved.0.is_none());
+        let resolved_view = resolved.1.expect("repository after Mark resolved");
+        assert!(resolved_view.files.iter().all(|file| !file.conflicted));
+        assert_eq!(
+            resolved_view.operation,
+            Some(RepositoryOperationView::Merge)
+        );
+    }
+
+    #[gpui::test]
+    async fn conflict_editor_saves_confirmed_draft_and_requires_mark_resolved_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "conflict.txt" && file.conflicted)
+            .expect("conflicted file in view");
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+
+        let initial = app_state(&app, cx, |app| {
+            (
+                app.repository.as_ref().unwrap().revision,
+                app.conflict.clone(),
+                app.conflict_editor_path.clone(),
+                app.conflict_editor_baseline.clone(),
+                app.pending_conflict_save.clone(),
+            )
+        });
+        let initial_revision = initial.0;
+        let initial_details = initial.1.expect("conflict details");
+        let initial_editor =
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone());
+        assert_eq!(initial.2.as_deref(), Some("conflict.txt"));
+        assert_eq!(
+            initial.3,
+            Some(ConflictEditorBaseline::Text(initial_editor.clone()))
+        );
+        assert_eq!(initial.4, None);
+        assert_eq!(
+            initial_details.worktree_text.as_deref(),
+            Some(initial_editor.as_str()),
+            "the editor must load the current worktree text"
+        );
+        assert!(initial_details.worktree_present);
+        assert!(!initial_details.worktree_is_binary);
+        assert!(initial_details.worktree_has_conflict_markers);
+        assert!(initial_editor.contains("<<<<<<<"));
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read initial worktree file"),
+            initial_editor
+        );
+        assert!(cx.debug_bounds("conflict-editor").is_some());
+        assert!(cx.debug_bounds("conflict-editor-input").is_some());
+        assert!(cx.debug_bounds("save-conflict-draft-button").is_some());
+        assert!(cx.debug_bounds("discard-conflict-draft-button").is_some());
+        assert_eq!(cx.debug_bounds("conflict-save-confirmation"), None);
+
+        scroll_into_view(cx, "save-conflict-draft-button", "conflict-details");
+        click(cx, "save-conflict-draft-button");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_conflict_save.clone()),
+            None,
+            "a clean draft has nothing to save"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision),
+            initial_revision
+        );
+
+        scroll_into_view(cx, "conflict-editor-input", "conflict-details");
+        click(cx, "conflict-editor-input");
+        cx.simulate_input("UNSAVED ");
+        assert_idle(&app, cx);
+        let with_prefix = app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone());
+        assert_eq!(with_prefix, format!("UNSAVED {initial_editor}"));
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after typing"),
+            initial_editor,
+            "typing in the editor must not write to disk"
+        );
+
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let blocked_refresh = app_state(&app, cx, |app| {
+            (
+                app.repository.as_ref().unwrap().revision,
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert_eq!(blocked_refresh.0, initial_revision);
+        assert_eq!(
+            blocked_refresh.1.as_ref().map(|error| error.code.as_str()),
+            Some("invalid_input")
+        );
+        assert!(blocked_refresh.2.contains("Unsaved conflict edits"));
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            with_prefix,
+            "blocking a refresh must keep the draft"
+        );
+        assert!(cx.debug_bounds("conflict-editor").is_some());
+
+        scroll_into_view(cx, "take-ours-button", "conflict-details");
+        click(cx, "take-ours-button");
+        assert_idle(&app, cx);
+        let blocked_side = app_state(&app, cx, |app| {
+            (
+                app.pending_conflict_side.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(blocked_side.0, None);
+        assert_eq!(blocked_side.1, initial_revision);
+        assert_eq!(cx.debug_bounds("take-conflict-side-confirmation"), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after blocked side action"),
+            initial_editor,
+            "an unsaved draft must block Take side"
+        );
+        click(cx, "quit-merge-button");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_operation_control),
+            None,
+            "an unsaved draft must block quitting the operation"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision),
+            initial_revision
+        );
+        assert_eq!(cx.debug_bounds("confirm-quit-merge"), None);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            with_prefix,
+            "blocking quit must keep the draft"
+        );
+
+        scroll_into_view(cx, "save-conflict-draft-button", "conflict-details");
+        click(cx, "save-conflict-draft-button");
+        let pending_save = app_state(&app, cx, |app| {
+            (
+                app.pending_conflict_save.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(
+            pending_save.0,
+            Some(PendingConflictSave {
+                path: "conflict.txt".into(),
+                text: with_prefix.clone(),
+            })
+        );
+        assert_eq!(pending_save.1, initial_revision);
+        assert!(cx.debug_bounds("conflict-save-confirmation").is_some());
+        assert!(cx.debug_bounds("confirm-save-conflict-draft").is_some());
+        assert!(cx.debug_bounds("cancel-save-conflict-draft").is_some());
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree while save is unconfirmed"),
+            initial_editor
+        );
+
+        scroll_into_view(cx, "cancel-save-conflict-draft", "conflict-details");
+        click(cx, "cancel-save-conflict-draft");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_conflict_save.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, initial_revision);
+        assert_eq!(cx.debug_bounds("conflict-save-confirmation"), None);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            with_prefix,
+            "cancelling the save must keep the draft"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after cancelling save"),
+            initial_editor
+        );
+
+        scroll_into_view(cx, "discard-conflict-draft-button", "conflict-details");
+        click(cx, "discard-conflict-draft-button");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            initial_editor,
+            "Discard draft restores the worktree baseline"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision),
+            initial_revision
+        );
+        assert_eq!(cx.debug_bounds("conflict-save-confirmation"), None);
+
+        scroll_into_view(cx, "conflict-editor-input", "conflict-details");
+        click(cx, "conflict-editor-input");
+        cx.simulate_keystrokes("home");
+        for _ in 0..initial_editor.chars().count() {
+            cx.simulate_keystrokes("delete");
+        }
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            "",
+            "the editor must be empty before typing the resolution"
+        );
+        cx.simulate_input("resolved in app");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("second line");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let final_text = "resolved in app\nsecond line\n";
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            final_text
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree before saving the resolution"),
+            initial_editor
+        );
+
+        scroll_into_view(cx, "save-conflict-draft-button", "conflict-details");
+        click(cx, "save-conflict-draft-button");
+        scroll_into_view(cx, "confirm-save-conflict-draft", "conflict-details");
+        click(cx, "confirm-save-conflict-draft");
+        assert_idle(&app, cx);
+        let saved = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+                app.pending_conflict_save.clone(),
+                app.conflict_editor_path.clone(),
+                app.conflict_editor_baseline.clone(),
+            )
+        });
+        assert!(
+            saved.0.is_none(),
+            "saving the conflict failed: {:?}",
+            saved.0
+        );
+        let saved_view = saved.1.expect("repository after saving the conflict draft");
+        assert!(saved_view.revision > initial_revision);
+        assert_eq!(saved_view.operation, Some(RepositoryOperationView::Merge));
+        assert!(
+            saved_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted),
+            "saving text must not silently mark the conflict resolved"
+        );
+        assert_eq!(saved.3, None);
+        assert_eq!(saved.4.as_deref(), Some("conflict.txt"));
+        assert_eq!(
+            saved.5,
+            Some(ConflictEditorBaseline::Text(final_text.to_owned()))
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read saved conflict resolution"),
+            final_text
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt",
+            "the index must remain unmerged until Mark resolved"
+        );
+        let saved_details = saved.2.expect("refreshed conflict details after save");
+        assert_eq!(
+            saved_details.worktree_text.as_deref(),
+            Some(final_text),
+            "the editor must reload the saved working-tree text"
+        );
+        assert!(!saved_details.worktree_has_conflict_markers);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            final_text
+        );
+        assert!(cx.debug_bounds("conflict-editor").is_some());
+        assert_eq!(cx.debug_bounds("conflict-save-confirmation"), None);
+
+        click(cx, "resolve-button-0");
+        assert_idle(&app, cx);
+        let resolved = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+                app.conflict_editor_path.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(resolved.0.is_none());
+        let resolved_view = resolved.1.expect("repository after Mark resolved");
+        assert!(resolved_view.files.iter().all(|file| !file.conflicted));
+        assert_eq!(
+            resolved_view.operation,
+            Some(RepositoryOperationView::Merge)
+        );
+        assert_eq!(resolved.2, None);
+        assert_eq!(resolved.3, None);
+        assert_eq!(resolved.4, Some(true));
+        assert_eq!(cx.debug_bounds("conflict-editor"), None);
+        assert!(cx.debug_bounds("continue-merge-button").is_some());
+
+        click(cx, "continue-merge-button");
+        assert_idle(&app, cx);
+        let merged = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+            )
+        });
+        assert!(merged.0.is_none(), "continue merge failed: {:?}", merged.0);
+        let merged_view = merged.1.expect("merged repository");
+        assert_eq!(merged_view.operation, None);
+        assert!(merged_view.files.is_empty());
+        assert_eq!(merged.2[0].parent_oids.len(), 2);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read merged in-app resolution"),
+            final_text
+        );
+    }
+
+    #[gpui::test]
+    async fn conflict_editor_preserves_draft_when_save_detects_external_drift(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "conflict.txt" && file.conflicted)
+            .expect("conflicted file in view");
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+
+        let initial_revision = app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
+        scroll_into_view(cx, "conflict-editor-input", "conflict-details");
+        click(cx, "conflict-editor-input");
+        cx.simulate_input("MY DRAFT ");
+        assert_idle(&app, cx);
+        let draft = app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone());
+        assert!(draft.starts_with("MY DRAFT <<<<<<<"));
+
+        scroll_into_view(cx, "save-conflict-draft-button", "conflict-details");
+        click(cx, "save-conflict-draft-button");
+        assert!(matches!(
+            app_state(&app, cx, |app| app.pending_conflict_save.clone()),
+            Some(PendingConflictSave { .. })
+        ));
+
+        // Another tool changes the conflicted file after the editor loaded it.
+        // `git status` remains `UU`, so only the content baseline can detect it.
+        let external_text = "edited by another tool\n";
+        repository.write("conflict.txt", external_text);
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+        scroll_into_view(cx, "confirm-save-conflict-draft", "conflict-details");
+        click(cx, "confirm-save-conflict-draft");
+        assert_idle(&app, cx);
+        let failed = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict.clone(),
+                app.pending_conflict_save.clone(),
+                app.conflict_editor_path.clone(),
+                app.conflict_editor_baseline.clone(),
+            )
+        });
+        assert_eq!(
+            failed.0.as_ref().map(|error| error.code.as_str()),
+            Some("stale_state"),
+            "an external content change must reject the save"
+        );
+        assert_eq!(failed.3, None);
+        let refreshed = failed.1.expect("repository after the rejected save");
+        assert!(refreshed.revision > initial_revision);
+        assert_eq!(refreshed.operation, Some(RepositoryOperationView::Merge));
+        assert!(
+            refreshed
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read externally edited conflict"),
+            external_text
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+        let refreshed_details = failed.2.expect("conflict details after the rejected save");
+        assert_eq!(
+            refreshed_details.worktree_text.as_deref(),
+            Some(external_text)
+        );
+        assert_eq!(failed.4.as_deref(), Some("conflict.txt"));
+        assert_eq!(
+            failed.5,
+            Some(ConflictEditorBaseline::Text(external_text.to_owned())),
+            "the draft must be preserved and compared with the refreshed disk baseline"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            draft,
+            "a stale save failure must not erase the user's draft"
+        );
+        assert!(cx.debug_bounds("conflict-editor").is_some());
+
+        // Retrying explicitly uses the refreshed revision and baseline; it is
+        // never an automatic replay of the rejected write.
+        scroll_into_view(cx, "save-conflict-draft-button", "conflict-details");
+        click(cx, "save-conflict-draft-button");
+        let retry_pending = app_state(&app, cx, |app| app.pending_conflict_save.clone());
+        assert_eq!(
+            retry_pending,
+            Some(PendingConflictSave {
+                path: "conflict.txt".into(),
+                text: draft.clone(),
+            })
+        );
+        scroll_into_view(cx, "confirm-save-conflict-draft", "conflict-details");
+        click(cx, "confirm-save-conflict-draft");
+        assert_idle(&app, cx);
+        let saved = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.conflict_editor_baseline.clone(),
+            )
+        });
+        assert!(saved.0.is_none(), "retry failed: {:?}", saved.0);
+        let saved_view = saved.1.expect("repository after the explicit retry");
+        assert!(saved_view.revision > refreshed.revision);
+        assert_eq!(saved_view.operation, Some(RepositoryOperationView::Merge));
+        assert!(
+            saved_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after the retried save"),
+            draft
+        );
+        assert_eq!(
+            saved.2,
+            Some(ConflictEditorBaseline::Text(draft.clone())),
+            "a successful save establishes a new baseline"
+        );
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            draft
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+    }
+
+    #[gpui::test]
+    async fn binary_worktree_conflict_does_not_open_the_text_editor_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = binary_conflicted_merge_fixture();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        let conflict_index = conflicted
+            .files
+            .iter()
+            .position(|file| file.path == "bin.dat" && file.conflicted)
+            .expect("conflicted binary file in view");
+        click(cx, leaked_selector("file-select", conflict_index));
+        assert_idle(&app, cx);
+        let state = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.conflict.clone(),
+                app.conflict_editor_path.clone(),
+                app.conflict_editor_baseline.clone(),
+            )
+        });
+        assert_eq!(
+            state.0.as_ref().map(|error| error.code.as_str()),
+            Some("git_command_failed"),
+            "selecting the conflict must not clear the paused merge error"
+        );
+        let details = state.1.expect("binary conflict details");
+        assert!(details.worktree_present);
+        assert!(details.worktree_is_binary);
+        assert!(details.worktree_text.is_none());
+        assert_eq!(state.2, None);
+        assert_eq!(state.3, None);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone()),
+            ""
+        );
+        assert!(cx.debug_bounds("conflict-editor-unavailable").is_some());
+        assert_eq!(cx.debug_bounds("conflict-editor"), None);
+        assert_eq!(cx.debug_bounds("conflict-editor-input"), None);
+        assert_eq!(cx.debug_bounds("save-conflict-draft-button"), None);
+        assert_eq!(cx.debug_bounds("discard-conflict-draft-button"), None);
+    }
+
+    #[gpui::test]
+    async fn cherry_pick_skip_requires_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_conflict_fixture();
+        let head_before = repository.head_oid();
+        let marker_before = fs::read_to_string(repository.path().join("conflict.txt"))
+            .expect("read conflicted cherry-pick worktree");
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let initial = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_operation_control,
+            )
+        });
+        assert!(
+            initial.0.is_none(),
+            "opening the paused pick failed: {:?}",
+            initial.0
+        );
+        let view = initial.1.expect("conflicted repository");
+        let initial_revision = view.revision;
+        assert_eq!(view.operation, Some(RepositoryOperationView::CherryPick));
+        assert!(
+            view.files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted)
+        );
+        assert_eq!(initial.2, None);
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("skip-cherry-pick-button").is_some());
+        assert!(cx.debug_bounds("quit-cherry-pick-button").is_some());
+        assert!(cx.debug_bounds("abort-cherry-pick-button").is_some());
+
+        click(cx, "skip-cherry-pick-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationControl::Skip(
+                RepositoryOperationView::CherryPick
+            ))
+        );
+        assert_eq!(pending.1, initial_revision);
+        assert_eq!(pending.2, Some(RepositoryOperationView::CherryPick));
+        assert!(cx.debug_bounds("confirm-skip-cherry-pick").is_some());
+        assert!(cx.debug_bounds("cancel-skip-cherry-pick").is_some());
+        assert_eq!(repository.head_oid(), head_before);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict during skip confirmation"),
+            marker_before,
+            "opening the skip confirmation must not change the worktree"
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+
+        click(cx, "cancel-skip-cherry-pick");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, initial_revision);
+        assert_eq!(cancelled.2, Some(RepositoryOperationView::CherryPick));
+        assert_eq!(cx.debug_bounds("confirm-skip-cherry-pick"), None);
+        assert_eq!(repository.head_oid(), head_before);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict after cancelling skip"),
+            marker_before
+        );
+
+        click(cx, "skip-cherry-pick-button");
+        click(cx, "confirm-skip-cherry-pick");
+        assert_idle(&app, cx);
+        let skipped = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_operation_control,
+            )
+        });
+        assert!(skipped.0.is_none(), "skip failed: {:?}", skipped.0);
+        let skipped_view = skipped
+            .1
+            .expect("repository after skipping the cherry-pick");
+        assert!(skipped_view.revision > initial_revision);
+        assert_eq!(skipped_view.operation, None);
+        assert!(skipped_view.files.is_empty());
+        assert_eq!(skipped.2, None);
+        assert_eq!(repository.head_oid(), head_before);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "2");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after skipped cherry-pick"),
+            "main\n"
+        );
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(cx.debug_bounds("skip-cherry-pick-button"), None);
+    }
+
+    #[gpui::test]
+    async fn merge_quit_requires_confirmation_and_leaves_conflicts_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = conflicted_merge_fixture();
+        let head_before = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature/conflict")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        click(cx, "merge-branch");
+        assert_idle(&app, cx);
+        let conflicted =
+            app_state(&app, cx, |app| app.repository.clone()).expect("conflicted repository");
+        assert_eq!(conflicted.operation, Some(RepositoryOperationView::Merge));
+        let initial_revision = conflicted.revision;
+        let marker_before = fs::read_to_string(repository.path().join("conflict.txt"))
+            .expect("read conflicted merge worktree");
+        assert!(cx.debug_bounds("skip-merge-button").is_none());
+        assert!(cx.debug_bounds("quit-merge-button").is_some());
+
+        click(cx, "quit-merge-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationControl::Quit(
+                RepositoryOperationView::Merge
+            ))
+        );
+        assert_eq!(pending.1, initial_revision);
+        assert_eq!(pending.2, Some(RepositoryOperationView::Merge));
+        assert!(cx.debug_bounds("confirm-quit-merge").is_some());
+        assert!(cx.debug_bounds("cancel-quit-merge").is_some());
+        assert_eq!(repository.head_oid(), head_before);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict during quit confirmation"),
+            marker_before
+        );
+
+        click(cx, "cancel-quit-merge");
+        let cancelled = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_control,
+                app.repository.as_ref().unwrap().revision,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(cancelled.0, None);
+        assert_eq!(cancelled.1, initial_revision);
+        assert_eq!(cancelled.2, Some(RepositoryOperationView::Merge));
+        assert_eq!(cx.debug_bounds("confirm-quit-merge"), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read conflict after cancelling quit"),
+            marker_before
+        );
+
+        click(cx, "quit-merge-button");
+        click(cx, "confirm-quit-merge");
+        assert_idle(&app, cx);
+        let quit = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.pending_operation_control,
+            )
+        });
+        assert!(quit.0.is_none(), "quit merge failed: {:?}", quit.0);
+        let quit_view = quit.1.expect("repository after quitting the merge");
+        assert!(quit_view.revision > initial_revision);
+        assert_eq!(quit_view.operation, None);
+        assert_eq!(quit_view.branch.head.as_deref(), Some("main"));
+        assert_eq!(quit.2, None);
+        assert!(
+            quit_view
+                .files
+                .iter()
+                .any(|file| file.path == "conflict.txt" && file.conflicted),
+            "quit must leave the conflict for external recovery"
+        );
+        assert_eq!(repository.head_oid(), head_before);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("conflict.txt"))
+                .expect("read worktree after quitting merge"),
+            marker_before
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "conflict.txt"]),
+            "UU conflict.txt"
+        );
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(cx.debug_bounds("quit-merge-button"), None);
+        assert_eq!(cx.debug_bounds("continue-merge-button"), None);
+    }
+
+    #[gpui::test]
+    async fn cherry_pick_allow_empty_option_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_empty_ui_fixture();
+        let main_oid = repository.head_oid();
+        let main_tree = repository.git(&["rev-parse", "main^{tree}"]);
+        let target_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        let history = app_state(&app, cx, |app| app.history.clone());
+        let commit_index = history
+            .iter()
+            .position(|commit| commit.oid == target_oid)
+            .expect("empty feature commit in feature history");
+        click(cx, leaked_selector("commit-row", commit_index));
+        let selected = app_state(&app, cx, |app| {
+            (
+                app.selected_commit.clone(),
+                app.cherry_pick_allow_empty,
+                app.repository.as_ref().unwrap().operation,
+            )
+        });
+        assert_eq!(selected.0.as_deref(), Some(target_oid.as_str()));
+        assert!(!selected.1);
+        assert_eq!(selected.2, None);
+        assert!(cx.debug_bounds("cherry-pick-allow-empty-toggle").is_some());
+
+        click(cx, "cherry-pick-allow-empty-toggle");
+        assert!(app_state(&app, cx, |app| app.cherry_pick_allow_empty));
+        click(cx, "cherry-pick-allow-empty-toggle");
+        assert!(!app_state(&app, cx, |app| app.cherry_pick_allow_empty));
+        click(cx, "cherry-pick-allow-empty-toggle");
+        assert!(app_state(&app, cx, |app| app.cherry_pick_allow_empty));
+
+        click(cx, "cherry-pick-commit-button");
+        let pending = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.repository.as_ref().unwrap().revision,
+            )
+        });
+        assert_eq!(
+            pending.0,
+            Some(PendingOperationStart::CherryPick {
+                commit_oid: target_oid.clone(),
+                allow_empty: true,
+            })
+        );
+        assert!(cx.debug_bounds("start-operation-confirmation").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+        click(cx, "cancel-start-operation");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_operation_start.clone()),
+            None
+        );
+        assert!(app_state(&app, cx, |app| app.cherry_pick_allow_empty));
+
+        click(cx, "cherry-pick-commit-button");
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let completed = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_commit.clone(),
+                app.cherry_pick_allow_empty,
+                app.history.clone(),
+                app.pending_operation_start.clone(),
+            )
+        });
+        assert!(
+            completed.0.is_none(),
+            "allow-empty cherry-pick failed: {:?}",
+            completed.0
+        );
+        let view = completed.1.expect("repository after empty cherry-pick");
+        assert_eq!(view.operation, None);
+        assert!(view.files.is_empty());
+        assert_eq!(completed.2, None);
+        assert!(!completed.3);
+        assert_eq!(completed.5, None);
+        assert_eq!(completed.4[0].subject, "empty feature work");
+        assert_eq!(completed.4[0].parent_oids, vec![main_oid.clone()]);
+        assert_ne!(repository.head_oid(), main_oid);
+        assert_eq!(repository.git(&["rev-parse", "HEAD^"]), main_oid);
+        assert_eq!(repository.git(&["rev-parse", "HEAD^{tree}"]), main_tree);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "3");
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/feature"]),
+            target_oid
+        );
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn cherry_pick_range_shift_selection_and_confirmation_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_range_ui_fixture();
+        let main_oid = repository.head_oid();
+        let source_oid = repository.git(&["rev-parse", "refs/heads/feature"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        assert_idle(&app, cx);
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let feature_index = branches
+            .iter()
+            .position(|branch| branch.name == "feature")
+            .expect("feature branch in list");
+        click(cx, leaked_selector("branch-row", feature_index));
+        assert_idle(&app, cx);
+        let history = app_state(&app, cx, |app| app.history.clone());
+        let range_one_index = history
+            .iter()
+            .position(|commit| commit.subject == "range one")
+            .expect("oldest range commit in feature history");
+        let range_two_index = history
+            .iter()
+            .position(|commit| commit.subject == "range two")
+            .expect("middle range commit in feature history");
+        let range_one_oid = history[range_one_index].oid.clone();
+        let range_two_oid = history[range_two_index].oid.clone();
+
+        click(cx, leaked_selector("commit-row", range_two_index));
+        let single = app_state(&app, cx, |app| {
+            (
+                app.selected_commit.clone(),
+                app.selected_commit_range.clone(),
+            )
+        });
+        assert_eq!(single.0.as_deref(), Some(range_two_oid.as_str()));
+        assert_eq!(single.1, None);
+        assert!(cx.debug_bounds("revert-commit-button").is_some());
+        assert_eq!(cx.debug_bounds("cherry-pick-range-info"), None);
+
+        let range_one_selector = leaked_selector("commit-row", range_one_index);
+        scroll_into_view(cx, range_one_selector, "history-scroll");
+        click_with_modifiers(cx, range_one_selector, Modifiers::shift());
+        let ranged = app_state(&app, cx, |app| {
+            (
+                app.selected_commit.clone(),
+                app.selected_commit_range.clone(),
+                app.pending_operation_start.clone(),
+                app.cherry_pick_allow_empty,
+            )
+        });
+        assert_eq!(ranged.0.as_deref(), Some(range_two_oid.as_str()));
+        assert_eq!(
+            ranged.1,
+            Some(vec![range_one_oid.clone(), range_two_oid.clone()]),
+            "the range is stored oldest-to-newest even when the first click was newer"
+        );
+        assert_eq!(ranged.2, None);
+        assert!(!ranged.3);
+        assert!(cx.debug_bounds("cherry-pick-range-info").is_some());
+        assert_eq!(cx.debug_bounds("revert-commit-button"), None);
+        assert!(cx.debug_bounds("cherry-pick-commit-button").is_some());
+
+        click(cx, "cherry-pick-commit-button");
+        let pending = app_state(&app, cx, |app| app.pending_operation_start.clone());
+        assert_eq!(
+            pending,
+            Some(PendingOperationStart::CherryPickRange {
+                commit_oids: vec![range_one_oid.clone(), range_two_oid.clone()],
+                allow_empty: false,
+            })
+        );
+        assert!(cx.debug_bounds("start-operation-confirmation").is_some());
+        assert_eq!(repository.head_oid(), main_oid);
+        click(cx, "cancel-start-operation");
+        let after_cancel = app_state(&app, cx, |app| {
+            (
+                app.pending_operation_start.clone(),
+                app.selected_commit.clone(),
+                app.selected_commit_range.clone(),
+            )
+        });
+        assert_eq!(after_cancel.0, None);
+        assert_eq!(after_cancel.1.as_deref(), Some(range_two_oid.as_str()));
+        assert_eq!(
+            after_cancel.2,
+            Some(vec![range_one_oid.clone(), range_two_oid.clone()])
+        );
+        assert_eq!(repository.head_oid(), main_oid);
+
+        click(cx, "cherry-pick-allow-empty-toggle");
+        assert!(app_state(&app, cx, |app| app.cherry_pick_allow_empty));
+        click(cx, "cherry-pick-commit-button");
+        let pending_with_empty = app_state(&app, cx, |app| app.pending_operation_start.clone());
+        assert_eq!(
+            pending_with_empty,
+            Some(PendingOperationStart::CherryPickRange {
+                commit_oids: vec![range_one_oid.clone(), range_two_oid.clone()],
+                allow_empty: true,
+            })
+        );
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let completed = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.selected_commit.clone(),
+                app.selected_commit_range.clone(),
+                app.cherry_pick_allow_empty,
+                app.history.clone(),
+                app.pending_operation_start.clone(),
+            )
+        });
+        assert!(
+            completed.0.is_none(),
+            "range cherry-pick failed: {:?}",
+            completed.0
+        );
+        let view = completed.1.expect("repository after the range cherry-pick");
+        assert_eq!(view.operation, None);
+        assert!(view.files.is_empty());
+        assert_eq!(view.branch.head.as_deref(), Some("main"));
+        assert_eq!(completed.2, None);
+        assert_eq!(completed.3, None);
+        assert!(!completed.4);
+        assert_eq!(completed.6, None);
+        assert_eq!(
+            completed
+                .5
+                .iter()
+                .map(|commit| commit.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["range two", "range one", "main work", "base"]
+        );
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "range two\nrange one\nmain work\nbase"
+        );
+        assert_eq!(repository.git(&["rev-parse", "HEAD~2"]), main_oid);
+        assert_eq!(
+            repository.git(&["rev-parse", "refs/heads/feature"]),
+            source_oid
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(
+            fs::read_to_string(repository.path().join("a.txt")).expect("read range one file"),
+            "range one\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("b.txt")).expect("read range two file"),
+            "range two\n"
+        );
+        assert!(
+            !repository.path().join("c.txt").exists(),
+            "the commit above the selected range must not be picked"
+        );
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("cherry-pick-range-info"), None);
+        assert_eq!(cx.debug_bounds("start-operation-confirmation"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn stale_commit_refreshes_without_retrying(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let initial_oid = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let revision_before_stage = opened.revision;
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        click(cx, "stage-button-0");
+        assert_idle(&app, cx);
+        click(cx, "commit-message-input");
+        cx.simulate_input("Do not replay this commit");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            "Do not replay this commit"
+        );
+
+        // Another process changes the repository after the UI snapshot was
+        // taken. The revision in DesktopApp is now stale even though the
+        // index still contains the earlier staged change.
+        repository.write("external.txt", "written outside the app\n");
+        let revision_before_commit =
+            app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
+        assert!(revision_before_commit > revision_before_stage);
+
+        click(cx, "commit-button");
+        assert_idle(&app, cx);
+
+        let failed = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.history.clone(),
+                app.writing,
+            )
+        });
+        let error = failed.0.expect("stale commit must surface an error");
+        assert_eq!(error.code, "stale_state");
+        assert!(!failed.3);
+
+        let refreshed = failed
+            .1
+            .expect("repository remains visible after the failure");
+        assert!(
+            refreshed.revision > revision_before_commit,
+            "a failed write must trigger a fresh repository snapshot"
+        );
+        let external = refreshed
+            .files
+            .iter()
+            .find(|file| file.path == "external.txt")
+            .expect("refresh must reveal the external untracked file");
+        assert!(external.unstaged);
+        assert!(
+            !external.staged,
+            "the failed write must not be replayed against the refreshed state"
+        );
+        let tracked = refreshed
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .expect("previously staged tracked file");
+        assert!(tracked.staged && !tracked.unstaged);
+
+        assert_eq!(repository.head_oid(), initial_oid);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "1");
+        assert_eq!(failed.2.len(), 1);
+        assert_eq!(failed.2[0].oid, initial_oid);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
+            "Do not replay this commit",
+            "a failed commit keeps the message so the user can decide what to do"
+        );
+
+        // Settling again must not create hidden retries or background writes.
+        cx.run_until_parked();
+        assert_eq!(repository.head_oid(), initial_oid);
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "external.txt"]),
+            "?? external.txt"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .error
+                .as_ref()
+                .map(|error| error.code.clone())),
+            Some("stale_state".to_owned())
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_edit_pause_banner_explains_and_hides_skip_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let output =
+            start_interactive_rebase_ui(&repository, "sed -i '1s/^pick /edit /' \"$1\"", "true");
+        assert!(
+            output.status.success(),
+            "interactive edit rebase failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            opened.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Edit)
+        );
+        assert_eq!(opened.branch.head, None);
+        assert!(opened.branch.detached);
+        assert!(cx.debug_bounds("rebase-pause-edit").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        assert!(cx.debug_bounds("abort-rebase-button").is_some());
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "edit Continue failed: {error:?}");
+        let view = view.expect("repository after continuing an edit stop");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 3\nfeature 2\nfeature 1\nmain change"
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_break_pause_banner_explains_and_hides_skip_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let output = start_interactive_rebase_ui(&repository, "sed -i '1a break' \"$1\"", "true");
+        assert!(
+            output.status.success(),
+            "interactive break rebase failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(
+            opened.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Break)
+        );
+        assert!(cx.debug_bounds("rebase-pause-break").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "break Continue failed: {error:?}");
+        let view = view.expect("repository after continuing a break");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 3\nfeature 2\nfeature 1\nmain change"
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_reword_pause_edits_message_and_continues_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let output =
+            start_interactive_rebase_ui(&repository, "sed -i '1s/^pick /reword /' \"$1\"", "false");
+        assert!(
+            !output.status.success(),
+            "a failing reword editor must leave the rebase paused"
+        );
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(
+            opened.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Reword)
+        );
+        assert!(opened.branch.detached);
+        assert_eq!(
+            opened
+                .rebase_pause
+                .as_ref()
+                .and_then(|pause| pause.message.as_deref()),
+            Some("feature 1")
+        );
+        let seeded = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(seeded, "feature 1");
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            opened
+                .rebase_pause
+                .as_ref()
+                .and_then(|pause| pause.commit_oid.clone())
+        );
+        assert!(cx.debug_bounds("reword-message-input").is_some());
+        assert!(cx.debug_bounds("rebase-pause-reword").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        let paused_head = repository.head_oid();
+
+        click(cx, "reword-message-input");
+        cx.simulate_keystrokes("end");
+        for _ in 0.."feature 1".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        let cleared = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(cleared, "");
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert_eq!(
+            error.as_ref().map(|error| error.code.as_str()),
+            Some("invalid_input"),
+            "an empty reword message must fail local validation"
+        );
+        let view = view.expect("the reword pause remains after validation");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            view.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Reword)
+        );
+        assert_eq!(
+            repository.head_oid(),
+            paused_head,
+            "empty-message validation must not touch Git"
+        );
+        assert!(cx.debug_bounds("reword-message-input").is_some());
+
+        click(cx, "reword-message-input");
+        cx.simulate_input("Reworded in app");
+        let draft = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(draft, "Reworded in app");
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let draft_after_refresh =
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(
+            draft_after_refresh, "Reworded in app",
+            "refreshing the same reword pause must preserve the message draft"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .repository
+                .as_ref()
+                .and_then(|repository| repository.rebase_pause.as_ref())
+                .map(|pause| pause.kind)),
+            Some(RebasePauseKindView::Reword)
+        );
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "reword message apply failed: {error:?}");
+        let view = view.expect("repository after continuing a reword stop");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 3\nfeature 2\nReworded in app\nmain change"
+        );
+        let draft_after = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(
+            draft_after, "",
+            "a completed reword clears its editor draft"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            None
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_empty_mode_selector_and_stop_keep_flow_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_empty_ui_fixture();
+        let main_oid = repository.git(&["rev-parse", "refs/heads/main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        assert_eq!(
+            app_state(&app, cx, |app| app.rebase_empty_mode),
+            RebaseEmptyMode::Drop
+        );
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        let main_full_name = branches[main_index].full_name.clone();
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_branch.clone()),
+            Some(main_full_name.clone())
+        );
+        for selector in [
+            "rebase-empty-mode-drop",
+            "rebase-empty-mode-keep",
+            "rebase-empty-mode-stop",
+            "rebase-empty-mode-description",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+
+        click(cx, "rebase-empty-mode-keep");
+        assert_eq!(
+            app_state(&app, cx, |app| app.rebase_empty_mode),
+            RebaseEmptyMode::Keep
+        );
+        click(cx, "rebase-branch-button");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_operation_start.clone()),
+            Some(PendingOperationStart::Rebase {
+                branch_full_name: main_full_name.clone(),
+                empty_mode: RebaseEmptyMode::Keep,
+            })
+        );
+        click(cx, "cancel-start-operation");
+        assert_eq!(
+            app_state(&app, cx, |app| {
+                (app.pending_operation_start.clone(), app.rebase_empty_mode)
+            }),
+            (None, RebaseEmptyMode::Keep),
+            "cancelling keeps the selected empty-commit mode"
+        );
+
+        click(cx, "rebase-empty-mode-stop");
+        assert_eq!(
+            app_state(&app, cx, |app| app.rebase_empty_mode),
+            RebaseEmptyMode::Stop
+        );
+        click(cx, "rebase-branch-button");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_operation_start.clone()),
+            Some(PendingOperationStart::Rebase {
+                branch_full_name: main_full_name,
+                empty_mode: RebaseEmptyMode::Stop,
+            })
+        );
+        click(cx, "confirm-start-operation");
+        assert_idle(&app, cx);
+        let after_start = app_state(&app, cx, |app| {
+            (
+                app.error.as_ref().map(|error| error.code.clone()),
+                app.repository.clone(),
+            )
+        });
+        assert_eq!(
+            after_start.0.as_deref(),
+            Some("git_command_failed"),
+            "Stop mode returns Git's non-zero exit after leaving a clean paused rebase"
+        );
+        let paused = after_start.1.expect("paused repository after Stop mode");
+        assert_eq!(paused.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            paused.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::EmptyCommit)
+        );
+        assert!(paused.files.is_empty());
+        assert!(paused.branch.detached);
+        assert_eq!(
+            repository.git(&["rev-parse", "HEAD"]),
+            main_oid,
+            "Stop mode must not commit the empty pick before the user chooses"
+        );
+        assert!(cx.debug_bounds("rebase-pause-empty-commit").is_some());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_some());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        assert!(cx.debug_bounds("skip-rebase-button").is_some());
+
+        click(cx, "keep-empty-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "Keep empty & continue failed: {error:?}");
+        let view = view.expect("repository after keeping the empty commit");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        assert_eq!(
+            repository.git(&["log", "--format=%s"]),
+            "feature later\nfeature same change\nmain same change\nbase"
+        );
+        assert_eq!(
+            repository.git(&["rev-parse", "HEAD~1^{tree}"]),
+            repository.git(&["rev-parse", "HEAD~2^{tree}"]),
+            "the explicitly kept commit has no tree change"
+        );
+    }
+
+    #[gpui::test]
+    async fn staging_and_unstaging_single_hunks_via_gpui(cx: &mut TestAppContext) {
+        let repository = hunk_stage_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        let files = app_state(&app, cx, |app| {
+            app.repository
+                .as_ref()
+                .map(|repository| repository.files.clone())
+                .unwrap_or_default()
+        });
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "notes.txt");
+        assert_eq!(files[0].kind, FileChangeKindView::Modified);
+        assert!(files[0].unstaged && !files[0].staged);
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let (diff, diff_staged) = app_state(&app, cx, |app| (app.diff.clone(), app.diff_staged));
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("unstaged diff");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(cx.debug_bounds("stage-hunk-0").is_some());
+        assert!(cx.debug_bounds("stage-hunk-1").is_some());
+        assert!(cx.debug_bounds("unstage-hunk-0").is_none());
+        assert!(cx.debug_bounds("hunk-header-0").is_some());
+
+        click(cx, "stage-hunk-0");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(error.is_none(), "first hunk stage failed: {error:?}");
+        let view = view.expect("repository after first hunk stage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("modified file after hunk stage");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("remaining unstaged diff");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 1);
+        assert!(cx.debug_bounds("stage-hunk-0").is_some());
+        assert!(cx.debug_bounds("stage-hunk-1").is_none());
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        assert!(cached.contains("+line 2 changed"));
+        assert!(!cached.contains("+line 18 changed"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        assert!(unstaged.contains("+line 18 changed"));
+        assert!(!unstaged.contains("+line 2 changed"));
+
+        click(cx, "stage-hunk-0");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(error.is_none(), "second hunk stage failed: {error:?}");
+        let view = view.expect("repository after both hunks staged");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("fully staged file");
+        assert!(file.staged && !file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("staged diff");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(cx.debug_bounds("unstage-hunk-0").is_some());
+        assert!(cx.debug_bounds("unstage-hunk-1").is_some());
+        assert!(cx.debug_bounds("stage-hunk-0").is_none());
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "M  notes.txt"
+        );
+
+        click(cx, "unstage-hunk-0");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(error.is_none(), "hunk unstage failed: {error:?}");
+        let view = view.expect("repository after hunk unstage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("partially staged file");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("remaining staged diff");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 1);
+        assert!(cx.debug_bounds("unstage-hunk-0").is_some());
+        assert!(cx.debug_bounds("unstage-hunk-1").is_none());
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        assert!(cached.contains("+line 18 changed"));
+        assert!(!cached.contains("+line 2 changed"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        assert!(unstaged.contains("+line 2 changed"));
+        assert!(!unstaged.contains("+line 18 changed"));
+
+        click(cx, "unstage-hunk-0");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(error.is_none(), "final hunk unstage failed: {error:?}");
+        let view = view.expect("repository after last hunk unstaged");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("unstaged-only file");
+        assert!(!file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("unstaged diff after last unstage");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(cx.debug_bounds("stage-hunk-0").is_some());
+        assert!(cx.debug_bounds("unstage-hunk-0").is_none());
+        assert!(
+            repository
+                .git(&["diff", "--cached", "--unified=0", "--", "notes.txt"])
+                .is_empty()
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "M notes.txt"
+        );
+        let worktree =
+            fs::read_to_string(repository.path().join("notes.txt")).expect("read final worktree");
+        assert!(worktree.contains("line 2 changed"));
+        assert!(worktree.contains("line 18 changed"));
+    }
+
+    #[gpui::test]
+    async fn selecting_multiple_hunks_stages_and_unstages_batches_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = hunk_batch_ui_fixture();
+        let worktree_before = fs::read_to_string(repository.path().join("notes.txt"))
+            .expect("read original worktree");
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let (diff, diff_staged) = app_state(&app, cx, |app| (app.diff.clone(), app.diff_staged));
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("unstaged three-hunk diff");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 3);
+        assert!(cx.debug_bounds("select-hunk-0").is_some());
+        assert!(cx.debug_bounds("select-hunk-1").is_some());
+        assert!(cx.debug_bounds("select-hunk-2").is_some());
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+        assert!(
+            app_state(&app, cx, |app| app.selected_hunks.is_empty()),
+            "a freshly loaded diff starts with no selected hunks"
+        );
+
+        click(cx, "select-hunk-1");
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_hunks
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![1]
+        );
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_some());
+        click(cx, "select-hunk-1");
+        assert!(app_state(&app, cx, |app| app.selected_hunks.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+
+        click(cx, "select-hunk-0");
+        assert!(cx.debug_bounds("clear-hunk-selection-button").is_some());
+        click(cx, "clear-hunk-selection-button");
+        assert!(app_state(&app, cx, |app| app.selected_hunks.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+
+        click(cx, "select-hunk-0");
+        scroll_into_view(cx, leaked_selector("select-hunk", 2), "diff-scroll");
+        click(cx, leaked_selector("select-hunk", 2));
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_hunks
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![0, 2]
+        );
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_some());
+        click(cx, "stage-selected-hunks-button");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged, selected) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_hunks.iter().copied().collect::<Vec<_>>(),
+            )
+        });
+        assert!(error.is_none(), "batch stage failed: {error:?}");
+        let view = view.expect("repository after batch stage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("partially staged file after batch");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("remaining unstaged diff");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 1);
+        assert!(selected.is_empty());
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        assert!(cached.contains("+line 2 changed"));
+        assert!(cached.contains("+line 28 changed"));
+        assert!(!cached.contains("+line 15 changed"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        assert!(unstaged.contains("+line 15 changed"));
+        assert!(!unstaged.contains("+line 2 changed"));
+        assert!(!unstaged.contains("+line 28 changed"));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+
+        click(cx, "select-hunk-0");
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_hunks
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![0]
+        );
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_some());
+        click(cx, "diff-mode-staged");
+        assert_idle(&app, cx);
+        let (selected, diff_staged, diff) = app_state(&app, cx, |app| {
+            (
+                app.selected_hunks.clone(),
+                app.diff_staged,
+                app.diff.clone(),
+            )
+        });
+        assert!(
+            selected.is_empty(),
+            "switching the diff side clears the hunk selection"
+        );
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("staged two-hunk diff after side switch");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_none());
+        click(cx, "diff-mode-unstaged");
+        assert_idle(&app, cx);
+
+        scroll_into_view(cx, "stage-hunk-0", "diff-scroll");
+        click(cx, "stage-hunk-0");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+            )
+        });
+        assert!(error.is_none(), "stage remaining hunk failed: {error:?}");
+        let view = view.expect("repository after staging all hunks");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("fully staged file");
+        assert!(file.staged && !file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("staged three-hunk diff");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 3);
+
+        click(cx, "select-hunk-0");
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_hunks
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![0]
+        );
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_some());
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let (error, selected, diff_staged, diff) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.selected_hunks.clone(),
+                app.diff_staged,
+                app.diff.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "refresh after selecting hunks failed: {error:?}"
+        );
+        assert!(
+            selected.is_empty(),
+            "refreshing the selected diff clears the hunk selection"
+        );
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("staged diff after refresh");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 3);
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_none());
+
+        click(cx, "select-hunk-0");
+        scroll_into_view(cx, leaked_selector("select-hunk", 2), "diff-scroll");
+        click(cx, leaked_selector("select-hunk", 2));
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_some());
+        click(cx, "unstage-selected-hunks-button");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged, selected) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_hunks.iter().copied().collect::<Vec<_>>(),
+            )
+        });
+        assert!(error.is_none(), "batch unstage failed: {error:?}");
+        let view = view.expect("repository after batch unstage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("partially staged file after unstage batch");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        let diff = diff.expect("remaining staged diff");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 1);
+        assert!(selected.is_empty());
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_none());
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        assert!(cached.contains("+line 15 changed"));
+        assert!(!cached.contains("+line 2 changed"));
+        assert!(!cached.contains("+line 28 changed"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        assert!(unstaged.contains("+line 2 changed"));
+        assert!(unstaged.contains("+line 28 changed"));
+        assert!(!unstaged.contains("+line 15 changed"));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("notes.txt"))
+                .expect("read worktree after batch unstage"),
+            worktree_before,
+            "multi-hunk UI actions must not modify the worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn selecting_diff_lines_stages_and_unstages_batches_via_gpui(cx: &mut TestAppContext) {
+        let repository = hunk_batch_ui_fixture();
+        let worktree_before = fs::read_to_string(repository.path().join("notes.txt"))
+            .expect("read original worktree");
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let (diff, diff_staged) = app_state(&app, cx, |app| (app.diff.clone(), app.diff_staged));
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("unstaged three-hunk diff");
+        assert_eq!(diff.hunks.len(), 3);
+        let add_line2 = diff_line_selection(&diff, DiffLineKindView::Addition, "line 2 changed");
+        let add_line15 = diff_line_selection(&diff, DiffLineKindView::Addition, "line 15 changed");
+        let add_line28 = diff_line_selection(&diff, DiffLineKindView::Addition, "line 28 changed");
+        let delete_line2 = diff_line_selection(&diff, DiffLineKindView::Deletion, "line 2");
+        let context_line = diff_line_selection(&diff, DiffLineKindView::Context, "line 1");
+        assert!(cx.debug_bounds(line_selector(add_line2)).is_some());
+        assert!(cx.debug_bounds(line_selector(delete_line2)).is_some());
+        assert!(
+            cx.debug_bounds(line_selector(context_line)).is_none(),
+            "context lines must not get selection controls"
+        );
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+        assert!(app_state(&app, cx, |app| {
+            app.selected_lines.is_empty() && app.selected_hunks.is_empty()
+        }));
+
+        click(cx, line_selector(add_line2));
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![add_line2]
+        );
+        assert!(app_state(&app, cx, |app| app.selected_hunks.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+        assert!(cx.debug_bounds("clear-line-selection-button").is_some());
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_none());
+
+        scroll_into_view(cx, leaked_selector("select-hunk", 1), "diff-scroll");
+        click(cx, leaked_selector("select-hunk", 1));
+        let (lines, hunks) = app_state(&app, cx, |app| {
+            (app.selected_lines.clone(), app.selected_hunks.clone())
+        });
+        assert!(
+            lines.is_empty(),
+            "choosing a whole hunk replaces any line-level selection"
+        );
+        assert_eq!(hunks.into_iter().collect::<Vec<_>>(), vec![1]);
+        assert!(cx.debug_bounds("stage-selected-hunks-button").is_some());
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+
+        scroll_into_view(cx, line_selector(add_line15), "diff-scroll");
+        click(cx, line_selector(add_line15));
+        let (lines, hunks) = app_state(&app, cx, |app| {
+            (app.selected_lines.clone(), app.selected_hunks.clone())
+        });
+        assert_eq!(lines.into_iter().collect::<Vec<_>>(), vec![add_line15]);
+        assert!(
+            hunks.is_empty(),
+            "choosing a line replaces any whole-hunk selection"
+        );
+        click(cx, line_selector(add_line15));
+        assert!(app_state(&app, cx, |app| app.selected_lines.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+
+        click(cx, line_selector(add_line15));
+        assert!(cx.debug_bounds("clear-line-selection-button").is_some());
+        click(cx, "clear-line-selection-button");
+        assert!(app_state(&app, cx, |app| app.selected_lines.is_empty()));
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+
+        click(cx, line_selector(add_line15));
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+        click(cx, "refresh-repository");
+        assert_idle(&app, cx);
+        let (error, lines, hunks) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.selected_lines.clone(),
+                app.selected_hunks.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "refresh after selecting lines failed: {error:?}"
+        );
+        assert!(
+            lines.is_empty() && hunks.is_empty(),
+            "refreshing the selected diff clears line and hunk selections"
+        );
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+
+        scroll_into_view(cx, line_selector(add_line2), "diff-scroll");
+        click(cx, line_selector(add_line2));
+        scroll_into_view(cx, line_selector(add_line28), "diff-scroll");
+        click(cx, line_selector(add_line28));
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![add_line2, add_line28]
+        );
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_some());
+        click(cx, "stage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged, lines, hunks) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.selected_hunks.clone(),
+            )
+        });
+        assert!(error.is_none(), "line batch stage failed: {error:?}");
+        let view = view.expect("repository after line batch stage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("partially staged file after line batch");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(false));
+        assert!(lines.is_empty() && hunks.is_empty());
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+        let diff = diff.expect("remaining unstaged diff");
+        assert!(!diff.staged);
+        assert_eq!(diff.hunks.len(), 3);
+        let remaining_selections = change_line_selections(&diff);
+        assert_eq!(remaining_selections.len(), 4);
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        let cached_lines: Vec<&str> = cached.lines().collect();
+        assert!(cached_lines.contains(&"+line 2 changed"));
+        assert!(cached_lines.contains(&"+line 28 changed"));
+        assert!(!cached_lines.contains(&"-line 2"));
+        assert!(!cached_lines.contains(&"+line 15 changed"));
+        assert!(!cached_lines.contains(&"-line 28"));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("notes.txt"))
+                .expect("read worktree after line batch stage"),
+            worktree_before
+        );
+
+        scroll_into_view(cx, line_selector(remaining_selections[0]), "diff-scroll");
+        click(cx, line_selector(remaining_selections[0]));
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![remaining_selections[0]]
+        );
+        click(cx, "diff-mode-staged");
+        assert_idle(&app, cx);
+        let (diff_staged, lines, hunks) = app_state(&app, cx, |app| {
+            (
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.selected_hunks.clone(),
+            )
+        });
+        assert_eq!(diff_staged, Some(true));
+        assert!(
+            lines.is_empty() && hunks.is_empty(),
+            "switching the diff side clears line and hunk selections"
+        );
+        click(cx, "diff-mode-unstaged");
+        assert_idle(&app, cx);
+        let (diff, diff_staged) = app_state(&app, cx, |app| (app.diff.clone(), app.diff_staged));
+        assert_eq!(diff_staged, Some(false));
+        let diff = diff.expect("unstaged diff after side switch");
+        assert!(!diff.staged);
+        let remaining_selections = change_line_selections(&diff);
+        assert_eq!(remaining_selections.len(), 4);
+        assert!(cx.debug_bounds("stage-selected-lines-button").is_none());
+
+        for selection in &remaining_selections {
+            scroll_into_view(cx, line_selector(*selection), "diff-scroll");
+            click(cx, line_selector(*selection));
+        }
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            remaining_selections
+        );
+        click(cx, "stage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged, lines) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+            )
+        });
+        assert!(error.is_none(), "stage remaining lines failed: {error:?}");
+        let view = view.expect("repository after staging remaining lines");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("fully staged file after line selection");
+        assert!(file.staged && !file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        assert!(lines.is_empty());
+        let diff = diff.expect("fully staged diff");
+        assert!(diff.staged);
+        assert_eq!(diff.hunks.len(), 3);
+        assert!(
+            repository
+                .git(&["diff", "--unified=0", "--", "notes.txt"])
+                .is_empty()
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "M  notes.txt"
+        );
+
+        let unstage_addition =
+            diff_line_selection(&diff, DiffLineKindView::Addition, "line 2 changed");
+        let unstage_deletion = diff_line_selection(&diff, DiffLineKindView::Deletion, "line 15");
+        scroll_into_view(cx, line_selector(unstage_addition), "diff-scroll");
+        click(cx, line_selector(unstage_addition));
+        scroll_into_view(cx, line_selector(unstage_deletion), "diff-scroll");
+        click(cx, line_selector(unstage_deletion));
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_lines
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![unstage_addition, unstage_deletion]
+        );
+        assert!(cx.debug_bounds("unstage-selected-lines-button").is_some());
+        assert!(cx.debug_bounds("unstage-selected-hunks-button").is_none());
+        click(cx, "unstage-selected-lines-button");
+        assert_idle(&app, cx);
+        let (error, view, diff, diff_staged, lines, hunks) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.diff.clone(),
+                app.diff_staged,
+                app.selected_lines.clone(),
+                app.selected_hunks.clone(),
+            )
+        });
+        assert!(error.is_none(), "line batch unstage failed: {error:?}");
+        let view = view.expect("repository after line batch unstage");
+        let file = view
+            .files
+            .iter()
+            .find(|file| file.path == "notes.txt")
+            .expect("partially staged file after line batch unstage");
+        assert!(file.staged && file.unstaged);
+        assert_eq!(diff_staged, Some(true));
+        assert!(lines.is_empty() && hunks.is_empty());
+        let diff = diff.expect("remaining staged diff");
+        assert!(diff.staged);
+        assert!(cx.debug_bounds("unstage-selected-lines-button").is_none());
+        let cached = repository.git(&["diff", "--cached", "--unified=0", "--", "notes.txt"]);
+        let cached_lines: Vec<&str> = cached.lines().collect();
+        assert!(cached_lines.contains(&"-line 2"));
+        assert!(cached_lines.contains(&"+line 15 changed"));
+        assert!(cached_lines.contains(&"-line 28"));
+        assert!(cached_lines.contains(&"+line 28 changed"));
+        assert!(!cached_lines.contains(&"+line 2 changed"));
+        assert!(!cached_lines.contains(&"-line 15"));
+        let unstaged = repository.git(&["diff", "--unified=0", "--", "notes.txt"]);
+        let unstaged_lines: Vec<&str> = unstaged.lines().collect();
+        assert!(unstaged_lines.contains(&"+line 2 changed"));
+        assert!(unstaged_lines.contains(&"-line 15"));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "MM notes.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(repository.path().join("notes.txt"))
+                .expect("read worktree after line batch unstage"),
+            worktree_before,
+            "line-level UI actions must not modify the worktree"
+        );
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ghd-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ghd-application = { path = "../../crates/application" }
+ghd-contracts = { path = "../../crates/contracts" }
+ghd-domain = { path = "../../crates/domain" }
+ghd-infra = { path = "../../crates/infra" }
+gpui.workspace = true
+gpui_platform.workspace = true
+tokio.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
