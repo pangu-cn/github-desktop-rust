@@ -7,7 +7,10 @@ use ghd_contracts::{
     ConflictStageViewKind, DiffLineKindView, FileChangeKindView, FileDiffView, RebasePauseKindView,
     RepositoryOperationView,
 };
-use ghd_domain::{DiffLineSelection, RebaseEmptyMode, RepositoryOperation};
+use ghd_domain::{
+    DiffLineSelection, RebaseEmptyMode, RebaseTodoAction, RebaseTodoInstruction,
+    RepositoryOperation,
+};
 use ghd_infra::GitCliEngine;
 
 fn run_git(directory: &std::path::Path, args: &[&str]) {
@@ -109,6 +112,64 @@ fn rebase_stack_fixture() -> tempfile::TempDir {
     directory
 }
 
+fn rebase_squash_fixture() -> tempfile::TempDir {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let repo = directory.path();
+    init_test_repository(repo);
+    fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    run_git(repo, &["add", "base.txt"]);
+    run_git(repo, &["commit", "-q", "-m", "base"]);
+    run_git(repo, &["checkout", "-q", "-b", "feature"]);
+    fs::write(repo.join("feature-1.txt"), "feature 1\n").expect("write first feature file");
+    run_git(repo, &["add", "-A"]);
+    run_git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feature 1",
+            "--author",
+            "Original One <one@example.invalid>",
+        ],
+    );
+    fs::write(repo.join("feature-2.txt"), "feature 2\n").expect("write second feature file");
+    run_git(repo, &["add", "-A"]);
+    run_git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feature 2",
+            "--author",
+            "Original Two <two@example.invalid>",
+        ],
+    );
+    fs::write(repo.join("feature-3.txt"), "feature 3\n").expect("write third feature file");
+    run_git(repo, &["add", "-A"]);
+    run_git(
+        repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feature 3",
+            "--author",
+            "Original Three <three@example.invalid>",
+        ],
+    );
+    fs::write(repo.join("feature-4.txt"), "feature 4\n").expect("write fourth feature file");
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "feature 4"]);
+    run_git(repo, &["checkout", "-q", "main"]);
+    fs::write(repo.join("main.txt"), "main\n").expect("write main file");
+    run_git(repo, &["add", "main.txt"]);
+    run_git(repo, &["commit", "-q", "-m", "main change"]);
+    run_git(repo, &["checkout", "-q", "feature"]);
+    directory
+}
+
 fn rebase_empty_mode_fixture() -> tempfile::TempDir {
     let directory = tempfile::tempdir().expect("temp directory");
     let repo = directory.path();
@@ -188,6 +249,13 @@ fn selection_for_line(
         }
     }
     panic!("line {kind:?} with content {content:?} was not found in the diff");
+}
+
+fn todo_instruction(oid: &str, action: RebaseTodoAction) -> RebaseTodoInstruction {
+    RebaseTodoInstruction {
+        commit_oid: oid.to_owned(),
+        action,
+    }
 }
 
 #[tokio::test]
@@ -5380,4 +5448,831 @@ async fn line_staging_preserves_crlf_and_rejects_unselected_no_newline_boundarie
         )
         .await
         .expect("unstaging only the added line remains representable");
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_plan_lists_commits_and_rejects_invalid_plans() {
+    let directory = rebase_stack_fixture();
+    let repo = directory.path();
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open rebase stack for todo plan");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read interactive rebase plan");
+    assert_eq!(
+        plan.iter()
+            .map(|commit| commit.subject.as_str())
+            .collect::<Vec<_>>(),
+        vec!["feature 1", "feature 2", "feature 3"],
+        "the plan is ordered oldest to newest"
+    );
+    let expected_oids = git_stdout(repo, &["rev-list", "--reverse", "main..HEAD"]);
+    assert_eq!(
+        plan.iter()
+            .map(|commit| commit.oid.as_str())
+            .collect::<Vec<_>>(),
+        expected_oids.lines().collect::<Vec<_>>()
+    );
+    assert!(plan.iter().all(|commit| commit.parent_oids.len() == 1));
+
+    for target in ["refs/heads/feature", "refs/heads/does-not-exist"] {
+        let error = service
+            .rebase_todo_plan(&opened.repository_id, target)
+            .await
+            .expect_err("the current branch and missing branches are invalid targets");
+        assert_eq!(error.code(), "invalid_input");
+    }
+
+    let original_head = git_stdout(repo, &["rev-parse", "HEAD"]);
+    let error = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &[],
+        )
+        .await
+        .expect_err("an empty todo plan must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    let all_pick = || {
+        plan.iter()
+            .map(|commit| todo_instruction(&commit.oid, RebaseTodoAction::Pick))
+            .collect::<Vec<_>>()
+    };
+    let mut missing = all_pick();
+    missing.pop();
+    let error = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &missing,
+        )
+        .await
+        .expect_err("a plan missing a commit must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    let mut duplicate = all_pick();
+    duplicate[1].commit_oid = duplicate[0].commit_oid.clone();
+    let error = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &duplicate,
+        )
+        .await
+        .expect_err("a duplicated commit id must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    let mut fixup_first = all_pick();
+    fixup_first[0].action = RebaseTodoAction::Fixup;
+    fixup_first[1].action = RebaseTodoAction::Drop;
+    fixup_first[2].action = RebaseTodoAction::Drop;
+    let error = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &fixup_first,
+        )
+        .await
+        .expect_err("fixup without a preceding kept commit must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    let mut squash_first = all_pick();
+    squash_first[0].action = RebaseTodoAction::Squash;
+    squash_first[1].action = RebaseTodoAction::Drop;
+    squash_first[2].action = RebaseTodoAction::Drop;
+    let error = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &squash_first,
+        )
+        .await
+        .expect_err("squash without a preceding kept commit must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    assert_eq!(git_stdout(repo, &["rev-parse", "HEAD"]), original_head);
+    assert_eq!(git_stdout(repo, &["branch", "--show-current"]), "feature");
+    assert!(git_stdout(repo, &["status", "--porcelain=v1"]).is_empty());
+
+    run_git(repo, &["merge", "--no-edit", "main"]);
+    let merge_service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let merge_opened = merge_service
+        .open_repository(repo)
+        .await
+        .expect("open merged history for todo validation");
+    let error = merge_service
+        .rebase_todo_plan(&merge_opened.repository_id, "refs/heads/main")
+        .await
+        .expect_err("a range containing a merge commit is outside the linear todo slice");
+    assert_eq!(error.code(), "invalid_input");
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_reorders_and_drops_commits() {
+    let directory = rebase_stack_fixture();
+    let repo = directory.path();
+    let main_oid = git_stdout(repo, &["rev-parse", "refs/heads/main"]);
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open before reordering rebase");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read plan before reordering");
+    assert_eq!(plan.len(), 3);
+    let todo = vec![
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Drop),
+    ];
+    let completed = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("reordered interactive rebase completes");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.rebase_pause, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(!completed.branch.detached);
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "-4", "--format=%s"]),
+        "feature 1\nfeature 2\nmain change\nbase",
+        "feature 2 is replayed first, feature 1 second, and feature 3 is dropped"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "4");
+    assert!(repo.join("feature-1.txt").is_file());
+    assert!(repo.join("feature-2.txt").is_file());
+    assert!(!repo.join("feature-3.txt").exists());
+    assert_eq!(
+        git_stdout(repo, &["rev-parse", "refs/heads/main"]),
+        main_oid
+    );
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_fixup_folds_the_previous_commit() {
+    let directory = rebase_stack_fixture();
+    let repo = directory.path();
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open before fixup rebase");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read plan before fixup");
+    assert_eq!(plan.len(), 3);
+    let todo = vec![
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Fixup),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Pick),
+    ];
+    let completed = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("fixup interactive rebase completes");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "--format=%s"]),
+        "feature 3\nfeature 1\nmain change\nbase"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "4");
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD~1:feature-2.txt"]),
+        "feature 2",
+        "the fixup commit's tree change is folded into feature 1"
+    );
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD:feature-3.txt"]),
+        "feature 3"
+    );
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_passes_the_selected_empty_mode() {
+    let directory = rebase_empty_mode_fixture();
+    let repo = directory.path();
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open empty-mode fixture for Keep");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read empty-mode plan");
+    assert_eq!(
+        plan.iter()
+            .map(|commit| commit.subject.as_str())
+            .collect::<Vec<_>>(),
+        vec!["feature same change", "feature later"]
+    );
+    let todo = plan
+        .iter()
+        .map(|commit| todo_instruction(&commit.oid, RebaseTodoAction::Pick))
+        .collect::<Vec<_>>();
+    let completed = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Keep,
+            &todo,
+        )
+        .await
+        .expect("Keep-mode interactive rebase completes");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert_eq!(
+        git_stdout(repo, &["log", "--format=%s"]),
+        "feature later\nfeature same change\nmain same change\nbase"
+    );
+    assert_eq!(
+        git_stdout(repo, &["rev-parse", "HEAD~1^{tree}"]),
+        git_stdout(repo, &["rev-parse", "HEAD~2^{tree}"]),
+        "the kept clean cherry-pick is an empty commit"
+    );
+
+    let stop_directory = rebase_empty_mode_fixture();
+    let stop_repo = stop_directory.path();
+    let stop_service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let stop_opened = stop_service
+        .open_repository(stop_repo)
+        .await
+        .expect("open empty-mode fixture for Stop");
+    let stop_plan = stop_service
+        .rebase_todo_plan(&stop_opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read Stop-mode plan");
+    let stop_todo = stop_plan
+        .iter()
+        .map(|commit| todo_instruction(&commit.oid, RebaseTodoAction::Pick))
+        .collect::<Vec<_>>();
+    let paused = stop_service
+        .rebase_interactive(
+            &stop_opened.repository_id,
+            stop_opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Stop,
+            &stop_todo,
+        )
+        .await
+        .expect("Stop mode returns the paused view rather than a failed start");
+    assert_eq!(paused.operation, Some(RepositoryOperationView::Rebase));
+    let pause = paused.rebase_pause.as_ref().expect("empty stop pause");
+    assert_eq!(pause.kind, RebasePauseKindView::EmptyCommit);
+    assert_eq!(pause.subject.as_deref(), Some("feature same change"));
+    assert!(paused.branch.detached);
+    assert!(paused.files.is_empty());
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_reword_and_edit_stops_resume_with_the_todo_state() {
+    let directory = rebase_stack_fixture();
+    let repo = directory.path();
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open before reword/edit interactive rebase");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read plan for reword/edit");
+    assert_eq!(plan.len(), 3);
+    let todo = vec![
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Reword),
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Edit),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Reword),
+    ];
+    let first_pause = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("a reword stop is a normal paused interactive start");
+    assert_eq!(first_pause.operation, Some(RepositoryOperationView::Rebase));
+    let first_pause_detail = first_pause
+        .rebase_pause
+        .as_ref()
+        .expect("first reword pause detail");
+    assert_eq!(first_pause_detail.kind, RebasePauseKindView::Reword);
+    assert_eq!(first_pause_detail.subject.as_deref(), Some("feature 1"));
+    assert_eq!(first_pause_detail.message.as_deref(), Some("feature 1"));
+    assert!(first_pause.branch.detached);
+    assert!(first_pause.files.is_empty());
+
+    let edit_pause = service
+        .reword_paused_commit(&opened.repository_id, first_pause.revision, "First reword")
+        .await
+        .expect("apply the first reword and stop at edit");
+    assert_eq!(edit_pause.operation, Some(RepositoryOperationView::Rebase));
+    assert_eq!(
+        edit_pause.rebase_pause.as_ref().map(|pause| pause.kind),
+        Some(RebasePauseKindView::Edit)
+    );
+    assert!(edit_pause.files.is_empty());
+
+    let second_reword_pause = service
+        .continue_operation(&opened.repository_id, edit_pause.revision)
+        .await
+        .expect("continuing from edit stops at the next reword without being an error");
+    assert_eq!(
+        second_reword_pause.operation,
+        Some(RepositoryOperationView::Rebase)
+    );
+    let second_reword = second_reword_pause
+        .rebase_pause
+        .as_ref()
+        .expect("second reword pause detail");
+    assert_eq!(second_reword.kind, RebasePauseKindView::Reword);
+    assert_eq!(second_reword.subject.as_deref(), Some("feature 3"));
+    assert_eq!(second_reword.message.as_deref(), Some("feature 3"));
+
+    let completed = service
+        .reword_paused_commit(
+            &opened.repository_id,
+            second_reword_pause.revision,
+            "Third reword",
+        )
+        .await
+        .expect("apply the second reword and finish");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.rebase_pause, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(!completed.branch.detached);
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "-4", "--format=%s"]),
+        "Third reword\nfeature 2\nFirst reword\nmain change"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "5");
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_squash_pauses_for_separated_groups_and_uses_custom_messages() {
+    let directory = rebase_squash_fixture();
+    let repo = directory.path();
+    let main_oid = git_stdout(repo, &["rev-parse", "refs/heads/main"]);
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open squash fixture");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read squash plan");
+    assert_eq!(
+        plan.iter()
+            .map(|commit| commit.subject.as_str())
+            .collect::<Vec<_>>(),
+        vec!["feature 1", "feature 2", "feature 3", "feature 4"]
+    );
+    let first_author = git_stdout(
+        repo,
+        &["show", "-s", "--format=%an <%ae>|%aI", plan[0].oid.as_str()],
+    );
+    let third_author = git_stdout(
+        repo,
+        &["show", "-s", "--format=%an <%ae>|%aI", plan[2].oid.as_str()],
+    );
+    let todo = vec![
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Squash),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[3].oid, RebaseTodoAction::Squash),
+    ];
+    let first = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("the first squash message stop is a normal paused start");
+    assert_eq!(first.operation, Some(RepositoryOperationView::Rebase));
+    assert!(first.branch.detached);
+    assert_eq!(
+        first
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.staged, file.unstaged))
+            .collect::<Vec<_>>(),
+        vec![("feature-2.txt", true, false)],
+        "the second commit's changes are staged for the squash combination"
+    );
+    let first_pause = first.rebase_pause.as_ref().expect("first squash pause");
+    assert_eq!(first_pause.kind, RebasePauseKindView::Squash);
+    assert_eq!(first_pause.subject.as_deref(), Some("feature 1"));
+    assert_eq!(
+        first_pause.commit_oid.as_deref(),
+        Some(plan[1].oid.as_str()),
+        "the stopped-sha identifies the commit being folded"
+    );
+    let first_message = first_pause
+        .message
+        .as_deref()
+        .expect("Git prepared the combined squash message");
+    assert!(first_message.starts_with("# This is a combination of 2 commits."));
+    assert!(first_message.contains("feature 1"));
+    assert!(first_message.contains("feature 2"));
+    assert_eq!(
+        git_stdout(repo, &["log", "-3", "--format=%s"]),
+        "feature 1\nmain change\nbase"
+    );
+    assert_eq!(
+        git_stdout(repo, &["status", "--porcelain=v1"]),
+        "A  feature-2.txt"
+    );
+
+    let paused_head = git_stdout(repo, &["rev-parse", "HEAD"]);
+    let error = service
+        .squash_paused_commit(&opened.repository_id, first.revision, " \n\t")
+        .await
+        .expect_err("a whitespace-only squash message must be rejected");
+    assert_eq!(error.code(), "invalid_input");
+    let error = service
+        .reword_paused_commit(&opened.repository_id, first.revision, "not a reword stop")
+        .await
+        .expect_err("the reword-only message path must reject a squash pause");
+    assert_eq!(error.code(), "invalid_input");
+    let error = service
+        .skip_operation(&opened.repository_id, first.revision)
+        .await
+        .expect_err("Skip must be unavailable at a squash pause");
+    assert_eq!(error.code(), "invalid_input");
+    assert_eq!(
+        git_stdout(repo, &["rev-parse", "HEAD"]),
+        paused_head,
+        "rejected squash actions must not touch Git"
+    );
+
+    let second = service
+        .squash_paused_commit(
+            &opened.repository_id,
+            first.revision,
+            "Combined one and two\n\nFirst squash body",
+        )
+        .await
+        .expect("applying the first squash message stops at the next separated squash");
+    assert_eq!(second.operation, Some(RepositoryOperationView::Rebase));
+    assert!(second.branch.detached);
+    assert_eq!(
+        second
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.staged))
+            .collect::<Vec<_>>(),
+        vec![("feature-4.txt", true)]
+    );
+    let second_pause = second
+        .rebase_pause
+        .as_ref()
+        .expect("second squash pause detail");
+    assert_eq!(second_pause.kind, RebasePauseKindView::Squash);
+    assert_eq!(second_pause.subject.as_deref(), Some("feature 3"));
+    assert_eq!(
+        second_pause.commit_oid.as_deref(),
+        Some(plan[3].oid.as_str())
+    );
+    let second_message = second_pause
+        .message
+        .as_deref()
+        .expect("Git prepared the second combined message");
+    assert!(second_message.starts_with("# This is a combination of 2 commits."));
+    assert!(second_message.contains("feature 3"));
+    assert!(second_message.contains("feature 4"));
+    assert_eq!(
+        git_stdout(repo, &["log", "-4", "--format=%s"]),
+        "feature 3\nCombined one and two\nmain change\nbase"
+    );
+    assert_eq!(
+        git_stdout(repo, &["status", "--porcelain=v1"]),
+        "A  feature-4.txt"
+    );
+
+    let completed = service
+        .squash_paused_commit(
+            &opened.repository_id,
+            second.revision,
+            "Combined three and four\n\nSecond squash body",
+        )
+        .await
+        .expect("the second squash message completes the rebase");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.rebase_pause, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(!completed.branch.detached);
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "-4", "--format=%s"]),
+        "Combined three and four\nCombined one and two\nmain change\nbase"
+    );
+    assert_eq!(
+        git_stdout(repo, &["log", "-1", "--format=%B"]),
+        "Combined three and four\n\nSecond squash body"
+    );
+    assert_eq!(
+        git_stdout(repo, &["log", "-1", "--format=%an <%ae>|%aI"]),
+        third_author,
+        "the second squash preserves the first commit of its own group"
+    );
+    assert_eq!(
+        git_stdout(repo, &["log", "-1", "--format=%an <%ae>|%aI", "HEAD~1"]),
+        first_author,
+        "the first squash preserves the first commit of its group"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "4");
+    for index in 1..=4 {
+        assert_eq!(
+            git_stdout(repo, &["show", &format!("HEAD:feature-{index}.txt")]),
+            format!("feature {index}")
+        );
+    }
+    assert_eq!(
+        git_stdout(repo, &["rev-parse", "refs/heads/main"]),
+        main_oid
+    );
+    assert_eq!(git_stdout(repo, &["branch", "--show-current"]), "feature");
+    assert!(git_stdout(repo, &["status", "--porcelain=v1"]).is_empty());
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_squash_groups_consecutive_squashes_into_one_message_pause() {
+    let directory = rebase_squash_fixture();
+    let repo = directory.path();
+    let main_oid = git_stdout(repo, &["rev-parse", "refs/heads/main"]);
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open consecutive squash fixture");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read consecutive squash plan");
+    assert_eq!(plan.len(), 4);
+    let first_author = git_stdout(
+        repo,
+        &["show", "-s", "--format=%an <%ae>|%aI", plan[0].oid.as_str()],
+    );
+    let todo = vec![
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Squash),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Squash),
+        todo_instruction(&plan[3].oid, RebaseTodoAction::Squash),
+    ];
+    let paused = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("Git groups consecutive squashes into one message-edit pause");
+    assert_eq!(paused.operation, Some(RepositoryOperationView::Rebase));
+    assert!(paused.branch.detached);
+    assert_eq!(
+        paused
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.staged, file.unstaged))
+            .collect::<Vec<_>>(),
+        vec![("feature-4.txt", true, false)],
+        "only the last commit of the consecutive squash group remains staged"
+    );
+    let pause = paused.rebase_pause.as_ref().expect("grouped squash pause");
+    assert_eq!(pause.kind, RebasePauseKindView::Squash);
+    assert_eq!(pause.subject.as_deref(), Some("feature 1"));
+    assert_eq!(pause.commit_oid.as_deref(), Some(plan[3].oid.as_str()));
+    let message = pause
+        .message
+        .as_deref()
+        .expect("Git prepared the grouped combined message");
+    assert!(message.starts_with("# This is a combination of 4 commits."));
+    for subject in ["feature 1", "feature 2", "feature 3", "feature 4"] {
+        assert!(
+            message.contains(subject),
+            "the grouped message must contain {subject}:\n{message}"
+        );
+    }
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD:feature-3.txt"]),
+        "feature 3",
+        "Git already folded the earlier squash steps into the temporary HEAD"
+    );
+    assert_eq!(
+        git_stdout(repo, &["status", "--porcelain=v1"]),
+        "A  feature-4.txt"
+    );
+
+    let completed = service
+        .squash_paused_commit(
+            &opened.repository_id,
+            paused.revision,
+            "Combined all four\n\nOne grouped squash body",
+        )
+        .await
+        .expect("one custom message completes the grouped squash steps");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.rebase_pause, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(!completed.branch.detached);
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "-3", "--format=%s"]),
+        "Combined all four\nmain change\nbase"
+    );
+    assert_eq!(
+        git_stdout(repo, &["log", "-1", "--format=%B"]),
+        "Combined all four\n\nOne grouped squash body"
+    );
+    assert_eq!(
+        git_stdout(repo, &["log", "-1", "--format=%an <%ae>|%aI"]),
+        first_author,
+        "the grouped squash preserves the first commit's author and author date"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "3");
+    for index in 1..=4 {
+        assert_eq!(
+            git_stdout(repo, &["show", &format!("HEAD:feature-{index}.txt")]),
+            format!("feature {index}")
+        );
+    }
+    assert_eq!(
+        git_stdout(repo, &["rev-parse", "refs/heads/main"]),
+        main_oid
+    );
+    assert_eq!(git_stdout(repo, &["branch", "--show-current"]), "feature");
+    assert!(git_stdout(repo, &["status", "--porcelain=v1"]).is_empty());
+}
+
+#[tokio::test]
+async fn interactive_rebase_todo_squash_conflict_resumes_to_message_pause() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let repo = directory.path();
+    init_test_repository(repo);
+    fs::write(repo.join("conflict.txt"), "base\n").expect("write base conflict file");
+    run_git(repo, &["add", "conflict.txt"]);
+    run_git(repo, &["commit", "-q", "-m", "base"]);
+    run_git(repo, &["checkout", "-q", "-b", "feature"]);
+    fs::write(repo.join("feature-1.txt"), "feature 1\n").expect("write first feature commit");
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "feature 1"]);
+    fs::write(repo.join("conflict.txt"), "feature\n").expect("write conflicting squash commit");
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "feature 2 conflict"]);
+    fs::write(repo.join("feature-3.txt"), "feature 3\n").expect("write trailing feature commit");
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "feature 3"]);
+    run_git(repo, &["checkout", "-q", "main"]);
+    fs::write(repo.join("conflict.txt"), "main\n").expect("write conflicting main change");
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "main change"]);
+    run_git(repo, &["checkout", "-q", "feature"]);
+
+    let service = RepositoryService::new(Arc::new(GitCliEngine::default()));
+    let opened = service
+        .open_repository(repo)
+        .await
+        .expect("open squash conflict fixture");
+    let plan = service
+        .rebase_todo_plan(&opened.repository_id, "refs/heads/main")
+        .await
+        .expect("read squash conflict plan");
+    let todo = vec![
+        todo_instruction(&plan[0].oid, RebaseTodoAction::Pick),
+        todo_instruction(&plan[1].oid, RebaseTodoAction::Squash),
+        todo_instruction(&plan[2].oid, RebaseTodoAction::Pick),
+    ];
+    let conflicted = service
+        .rebase_interactive(
+            &opened.repository_id,
+            opened.revision,
+            "refs/heads/main",
+            RebaseEmptyMode::Drop,
+            &todo,
+        )
+        .await
+        .expect("a conflict on a squash step is a normal paused start");
+    assert_eq!(conflicted.operation, Some(RepositoryOperationView::Rebase));
+    assert_eq!(
+        conflicted.rebase_pause.as_ref().map(|pause| pause.kind),
+        Some(RebasePauseKindView::Conflict)
+    );
+    assert_eq!(
+        conflicted
+            .files
+            .iter()
+            .filter(|file| file.conflicted)
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["conflict.txt"]
+    );
+    assert_eq!(
+        conflicted
+            .rebase_pause
+            .as_ref()
+            .and_then(|pause| pause.message.as_deref())
+            .map(|message| message.contains("feature 2 conflict")),
+        Some(true),
+        "the paused message is the prepared squash combination"
+    );
+
+    fs::write(repo.join("conflict.txt"), "resolved\n").expect("write conflict resolution");
+    let resolved = service
+        .mark_conflict_resolved(&opened.repository_id, conflicted.revision, "conflict.txt")
+        .await
+        .expect("stage the squash conflict resolution");
+    assert_eq!(resolved.operation, Some(RepositoryOperationView::Rebase));
+    assert!(resolved.files.iter().all(|file| !file.conflicted));
+    assert!(
+        resolved
+            .files
+            .iter()
+            .any(|file| file.path == "conflict.txt" && file.staged)
+    );
+    let squash_pause = resolved
+        .rebase_pause
+        .as_ref()
+        .expect("resolved conflict must expose the squash message pause");
+    assert_eq!(squash_pause.kind, RebasePauseKindView::Squash);
+    assert_eq!(squash_pause.subject.as_deref(), Some("feature 1"));
+    let prepared_message = squash_pause
+        .message
+        .as_deref()
+        .expect("resolved squash pause has the prepared message");
+    assert!(prepared_message.contains("feature 1"));
+    assert!(prepared_message.contains("feature 2 conflict"));
+
+    let completed = service
+        .squash_paused_commit(
+            &opened.repository_id,
+            resolved.revision,
+            "Combined with resolved conflict",
+        )
+        .await
+        .expect("applying the squash message commits the resolution and finishes");
+    assert_eq!(completed.operation, None);
+    assert_eq!(completed.rebase_pause, None);
+    assert_eq!(completed.branch.head.as_deref(), Some("feature"));
+    assert!(completed.files.is_empty());
+    assert_eq!(
+        git_stdout(repo, &["log", "-4", "--format=%s"]),
+        "feature 3\nCombined with resolved conflict\nmain change\nbase"
+    );
+    assert_eq!(git_stdout(repo, &["rev-list", "--count", "HEAD"]), "4");
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD~1:conflict.txt"]),
+        "resolved"
+    );
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD~1:feature-1.txt"]),
+        "feature 1"
+    );
+    assert_eq!(
+        git_stdout(repo, &["show", "HEAD:feature-3.txt"]),
+        "feature 3"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("conflict.txt")).expect("read resolved worktree file"),
+        "resolved\n"
+    );
+    assert!(git_stdout(repo, &["status", "--porcelain=v1"]).is_empty());
 }

@@ -9,7 +9,7 @@ use ghd_contracts::{
     ConflictStageViewKind, DiffLineKindView, FileChangeKindView, FileChangeView, FileDiffView,
     RebasePauseKindView, RepositoryOperationView, RepositoryView,
 };
-use ghd_domain::{DiffLineSelection, RebaseEmptyMode};
+use ghd_domain::{DiffLineSelection, RebaseEmptyMode, RebaseTodoAction, RebaseTodoInstruction};
 use ghd_infra::GitCliEngine;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, KeyBinding, Render, StyleRefinement,
@@ -107,6 +107,8 @@ struct DesktopApp {
     selected_commit_range: Option<Vec<String>>,
     cherry_pick_allow_empty: bool,
     rebase_empty_mode: RebaseEmptyMode,
+    rebase_todo_editor: Option<RebaseTodoEditorState>,
+    rebase_todo_loading: bool,
     selected_file: Option<String>,
     pending_discard: Option<String>,
     pending_delete_branch: Option<String>,
@@ -134,6 +136,7 @@ struct DesktopApp {
     branches_generation: u64,
     history_generation: u64,
     diff_generation: u64,
+    rebase_todo_generation: u64,
 }
 
 enum SelectedContent {
@@ -158,6 +161,22 @@ enum PendingOperationStart {
     Revert {
         commit_oid: String,
     },
+}
+
+#[derive(Debug, Clone)]
+struct RebaseTodoRow {
+    commit_oid: String,
+    subject: String,
+    action: RebaseTodoAction,
+}
+
+#[derive(Debug, Clone)]
+struct RebaseTodoEditorState {
+    repository_id: String,
+    target_full_name: String,
+    target_name: String,
+    base_revision: u32,
+    rows: Vec<RebaseTodoRow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +281,8 @@ impl DesktopApp {
             selected_commit_range: None,
             cherry_pick_allow_empty: false,
             rebase_empty_mode: RebaseEmptyMode::Drop,
+            rebase_todo_editor: None,
+            rebase_todo_loading: false,
             selected_file: None,
             pending_discard: None,
             pending_delete_branch: None,
@@ -287,6 +308,7 @@ impl DesktopApp {
             branches_generation: 0,
             history_generation: 0,
             diff_generation: 0,
+            rebase_todo_generation: 0,
         }
     }
 
@@ -368,12 +390,29 @@ impl DesktopApp {
         true
     }
 
+    fn block_on_rebase_todo_plan(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        if self.rebase_todo_editor.is_none() && !self.rebase_todo_loading {
+            return false;
+        }
+        self.error = Some(UiError::local(
+            "invalid_input",
+            format!("finish or cancel the interactive rebase plan before you {action}"),
+            "Select Start interactive rebase or Cancel in the plan editor first.",
+        ));
+        self.status_message = "Finish or cancel the interactive rebase plan first.".into();
+        cx.notify();
+        true
+    }
+
     // ------------------------------------------------------------------
     // Commands sent from the GPUI view.
     // ------------------------------------------------------------------
 
     fn open_repository(&mut self, cx: &mut Context<Self>) {
         if self.working {
+            return;
+        }
+        if self.block_on_rebase_todo_plan("open another repository", cx) {
             return;
         }
         if self.block_on_unsaved_conflict_draft("open another repository", cx) {
@@ -445,6 +484,9 @@ impl DesktopApp {
 
     fn refresh_repository(&mut self, cx: &mut Context<Self>) {
         if self.working {
+            return;
+        }
+        if self.block_on_rebase_todo_plan("refresh the repository", cx) {
             return;
         }
         if self.block_on_unsaved_conflict_draft("refresh the repository", cx) {
@@ -1516,6 +1558,244 @@ impl DesktopApp {
         cx.notify();
     }
 
+    fn request_open_rebase_todo(&mut self, full_name: String, cx: &mut Context<Self>) {
+        if self.working || self.rebase_todo_loading {
+            return;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.branch.unborn || repository.branch.detached
+        {
+            return;
+        }
+        let Some(target_name) = self
+            .branches
+            .iter()
+            .find(|branch| {
+                branch.full_name == full_name
+                    && branch.kind == ghd_contracts::BranchKindView::Local
+                    && !branch.is_head
+            })
+            .map(|branch| branch.name.clone())
+        else {
+            return;
+        };
+        let repository_id = repository.repository_id.clone();
+        self.pending_discard = None;
+        self.pending_delete_branch = None;
+        self.pending_operation_control = None;
+        self.pending_operation_start = None;
+        self.pending_conflict_side = None;
+        self.pending_conflict_save = None;
+        self.error = None;
+        self.diff_error = None;
+        self.rebase_todo_generation = self.rebase_todo_generation.wrapping_add(1);
+        let generation = self.rebase_todo_generation;
+        self.rebase_todo_loading = true;
+        self.status_message = format!("Loading commits to replay onto {target_name}...");
+        cx.notify();
+
+        let service = self.service.clone();
+        let worker_repository_id = repository_id.clone();
+        let service_full_name = full_name.clone();
+        let join = self.runtime.spawn(async move {
+            service
+                .rebase_todo_plan(&worker_repository_id, &service_full_name)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(result) => result.map_err(UiError::from_app),
+                Err(error) => Err(UiError::internal(format!(
+                    "the repository worker stopped unexpectedly: {error}"
+                ))),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.rebase_todo_generation != generation {
+                    return;
+                }
+                this.rebase_todo_loading = false;
+                match outcome {
+                    Ok(commits) => {
+                        let Some(repository) = this.repository.as_ref() else {
+                            return;
+                        };
+                        if repository.repository_id != repository_id {
+                            return;
+                        }
+                        let count = commits.len();
+                        let rows = commits
+                            .into_iter()
+                            .map(|commit| RebaseTodoRow {
+                                commit_oid: commit.oid,
+                                subject: commit.subject,
+                                action: RebaseTodoAction::Pick,
+                            })
+                            .collect();
+                        this.rebase_todo_editor = Some(RebaseTodoEditorState {
+                            repository_id: repository_id.clone(),
+                            target_full_name: full_name.clone(),
+                            target_name: target_name.clone(),
+                            base_revision: repository.revision,
+                            rows,
+                        });
+                        this.error = None;
+                        this.status_message = if count == 0 {
+                            format!("No commits to replay onto {target_name}.")
+                        } else {
+                            format!(
+                                "Review or reorder {count} commit(s), then start the interactive rebase onto {target_name}."
+                            )
+                        };
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                        this.status_message =
+                            format!("Could not load commits to replay onto {target_name}.");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_rebase_todo_action(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some((label, oid, subject)) = self.rebase_todo_editor.as_mut().and_then(|editor| {
+            let row = editor.rows.get_mut(index)?;
+            row.action = row.action.next();
+            Some((
+                row.action.label(),
+                row.commit_oid.clone(),
+                row.subject.clone(),
+            ))
+        }) else {
+            return;
+        };
+        self.error = None;
+        self.status_message = format!("{label} selected for {} \"{subject}\".", short_oid(&oid));
+        cx.notify();
+    }
+
+    fn move_rebase_todo_row(&mut self, index: usize, offset: isize, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(destination) = self.rebase_todo_editor.as_mut().and_then(|editor| {
+            let destination = index.checked_add_signed(offset)?;
+            if destination >= editor.rows.len() {
+                return None;
+            }
+            editor.rows.swap(index, destination);
+            Some(destination)
+        }) else {
+            return;
+        };
+        self.error = None;
+        self.status_message = format!("Moved commit to position {}.", destination + 1);
+        cx.notify();
+    }
+
+    fn cancel_rebase_todo(&mut self, cx: &mut Context<Self>) {
+        if self.working || self.rebase_todo_loading {
+            return;
+        }
+        if self.rebase_todo_editor.take().is_some() {
+            self.rebase_todo_generation = self.rebase_todo_generation.wrapping_add(1);
+            self.error = None;
+            self.status_message =
+                "Interactive rebase plan cancelled. No Git command was run.".into();
+            cx.notify();
+        }
+    }
+
+    fn request_start_rebase_todo(&mut self, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("start an interactive rebase", cx) {
+            return;
+        }
+        let Some(editor) = self.rebase_todo_editor.as_ref() else {
+            return;
+        };
+        let Some(repository) = self.repository.as_ref() else {
+            return;
+        };
+        if repository.operation.is_some() || repository.repository_id != editor.repository_id {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                "the repository changed after the interactive rebase plan was loaded",
+                "Cancel the plan, reload the repository, and load a fresh plan.",
+            ));
+            self.status_message =
+                "The rebase plan is stale. Cancel it and load a fresh plan.".into();
+            cx.notify();
+            return;
+        }
+        if let Some(message) = rebase_todo_local_error(&editor.rows) {
+            self.error = Some(UiError::local(
+                "invalid_input",
+                message.clone(),
+                "Adjust the interactive rebase plan, then start again.",
+            ));
+            self.status_message = message;
+            cx.notify();
+            return;
+        }
+        let repository_id = editor.repository_id.clone();
+        let revision = editor.base_revision;
+        let target_full_name = editor.target_full_name.clone();
+        let target_name = editor.target_name.clone();
+        let empty_mode = self.rebase_empty_mode;
+        let todo = editor
+            .rows
+            .iter()
+            .map(|row| RebaseTodoInstruction {
+                commit_oid: row.commit_oid.clone(),
+                action: row.action,
+            })
+            .collect::<Vec<_>>();
+        self.rebase_todo_editor = None;
+        self.error = None;
+        self.diff_error = None;
+        let service = self.service.clone();
+        let pending = format!("Starting the interactive rebase onto {target_name}...");
+        let failure = format!("Interactive rebase onto {target_name} did not start");
+        let operation = async move {
+            service
+                .rebase_interactive(
+                    &repository_id,
+                    revision,
+                    &target_full_name,
+                    empty_mode,
+                    &todo,
+                )
+                .await
+                .map(|repository| {
+                    let message = if repository.operation == Some(RepositoryOperationView::Rebase) {
+                        "Interactive rebase paused; review the operation banner to continue or abort."
+                            .to_owned()
+                    } else {
+                        format!("Interactive rebase onto {target_name} completed.")
+                    };
+                    WriteOutcome {
+                        repository,
+                        message,
+                        clear_commit_form: false,
+                        clear_branch_name: false,
+                        reset_history_selection: true,
+                    }
+                })
+        };
+        self.run_write(cx, pending, failure, operation);
+    }
+
     fn request_cherry_pick_commit_confirmation(&mut self, oid: String, cx: &mut Context<Self>) {
         if self.working {
             return;
@@ -2022,20 +2302,34 @@ impl DesktopApp {
         let label = pending_operation.label();
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
-        let reword_pause = pending_operation == RepositoryOperationView::Rebase
-            && repository
-                .rebase_pause
-                .as_ref()
-                .is_some_and(|pause| pause.kind == RebasePauseKindView::Reword);
-        let reword_message = if reword_pause {
+        let message_pause_kind = if pending_operation == RepositoryOperationView::Rebase {
+            repository.rebase_pause.as_ref().and_then(|pause| {
+                matches!(
+                    pause.kind,
+                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                )
+                .then_some(pause.kind)
+            })
+        } else {
+            None
+        };
+        let pause_message = if let Some(kind) = message_pause_kind {
+            let message_label = match kind {
+                RebasePauseKindView::Reword => "Reword",
+                RebasePauseKindView::Squash => "Squash",
+                _ => unreachable!("only message-edit pauses reach this branch"),
+            };
             let message = self.reword_message_value.read(cx).trim().to_owned();
             if message.is_empty() {
                 self.error = Some(UiError::local(
                     "invalid_input",
-                    "Reword message must not be empty",
+                    format!("{message_label} message must not be empty"),
                     "Enter a commit message, then select Apply message & continue.",
                 ));
-                self.status_message = "Enter a reword message before continuing the rebase.".into();
+                self.status_message = format!(
+                    "Enter a {} message before continuing the rebase.",
+                    message_label.to_lowercase()
+                );
                 cx.notify();
                 return;
             }
@@ -2044,34 +2338,64 @@ impl DesktopApp {
             None
         };
         let service = self.service.clone();
-        let (pending, failure, success) = if reword_message.is_some() {
-            (
+        let (pending, failure, success) = match message_pause_kind {
+            Some(RebasePauseKindView::Reword) => (
                 "Applying the reword message and continuing...".to_owned(),
                 "Could not apply the reword message".to_owned(),
                 "Reword message applied; the rebase continued.".to_owned(),
-            )
-        } else {
-            (
+            ),
+            Some(RebasePauseKindView::Squash) => (
+                "Applying the squash message and continuing...".to_owned(),
+                "Could not apply the squash message".to_owned(),
+                "Squash message applied; the rebase continued.".to_owned(),
+            ),
+            _ => (
                 format!("Continuing {label}..."),
                 format!("Could not continue {label}"),
                 format!("{title} completed."),
-            )
+            ),
         };
         let operation = async move {
-            let result = match reword_message {
-                Some(message) => {
+            let applied_message = message_pause_kind;
+            let result = match (message_pause_kind, pause_message) {
+                (Some(RebasePauseKindView::Reword), Some(message)) => {
                     service
                         .reword_paused_commit(&repository_id, revision, &message)
                         .await
                 }
-                None => service.continue_operation(&repository_id, revision).await,
+                (Some(RebasePauseKindView::Squash), Some(message)) => {
+                    service
+                        .squash_paused_commit(&repository_id, revision, &message)
+                        .await
+                }
+                _ => service.continue_operation(&repository_id, revision).await,
             };
-            result.map(|repository| WriteOutcome {
-                repository,
-                message: success,
-                clear_commit_form: false,
-                clear_branch_name: false,
-                reset_history_selection: true,
+            result.map(|repository| {
+                let message = if repository.operation == Some(RepositoryOperationView::Rebase)
+                    && repository.rebase_pause.is_some()
+                {
+                    match applied_message {
+                        Some(RebasePauseKindView::Reword) => {
+                            "Reword message applied; review the operation banner for the next step."
+                                .to_owned()
+                        }
+                        Some(RebasePauseKindView::Squash) => {
+                            "Squash message applied; review the operation banner for the next step."
+                                .to_owned()
+                        }
+                        _ => "Rebase paused; review the operation banner to continue or abort."
+                            .to_owned(),
+                    }
+                } else {
+                    success
+                };
+                WriteOutcome {
+                    repository,
+                    message,
+                    clear_commit_form: false,
+                    clear_branch_name: false,
+                    reset_history_selection: true,
+                }
             })
         };
         self.run_write(cx, pending, failure, operation);
@@ -2101,12 +2425,22 @@ impl DesktopApp {
             service
                 .keep_empty_rebase_commit(&repository_id, revision)
                 .await
-                .map(|repository| WriteOutcome {
-                    repository,
-                    message: success,
-                    clear_commit_form: false,
-                    clear_branch_name: false,
-                    reset_history_selection: true,
+                .map(|repository| {
+                    let message = if repository.operation == Some(RepositoryOperationView::Rebase)
+                        && repository.rebase_pause.is_some()
+                    {
+                        "Empty commit kept; review the operation banner for the next step."
+                            .to_owned()
+                    } else {
+                        success
+                    };
+                    WriteOutcome {
+                        repository,
+                        message,
+                        clear_commit_form: false,
+                        clear_branch_name: false,
+                        reset_history_selection: true,
+                    }
                 })
         };
         self.run_write(cx, pending, failure, operation);
@@ -2456,6 +2790,9 @@ impl DesktopApp {
             .as_ref()
             .is_some_and(|repository| repository.repository_id == view.repository_id);
         self.view_generation = self.view_generation.wrapping_add(1);
+        self.rebase_todo_editor = None;
+        self.rebase_todo_loading = false;
+        self.rebase_todo_generation = self.rebase_todo_generation.wrapping_add(1);
         self.pending_discard = None;
         self.pending_delete_branch = None;
         self.pending_operation_control = None;
@@ -2466,16 +2803,19 @@ impl DesktopApp {
         self.cherry_pick_allow_empty = false;
         self.rebase_empty_mode = RebaseEmptyMode::Drop;
 
-        let reword_seed = if view.operation == Some(RepositoryOperationView::Rebase) {
+        let pause_message_seed = if view.operation == Some(RepositoryOperationView::Rebase) {
             view.rebase_pause.as_ref().and_then(|pause| {
-                if pause.kind != RebasePauseKindView::Reword {
+                if !matches!(
+                    pause.kind,
+                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                ) {
                     return None;
                 }
                 let target = pause
                     .commit_oid
                     .clone()
                     .or_else(|| pause.subject.clone())
-                    .unwrap_or_else(|| "reword-pause".to_owned());
+                    .unwrap_or_else(|| "message-edit-pause".to_owned());
                 let message = pause
                     .message
                     .clone()
@@ -2486,7 +2826,7 @@ impl DesktopApp {
         } else {
             None
         };
-        if let Some((target, message)) = reword_seed {
+        if let Some((target, message)) = pause_message_seed {
             if self.reword_message_target.as_deref() != Some(target.as_str()) {
                 self.reword_message_target = Some(target);
                 self.reword_message_value.update(cx, |value, cx| {
@@ -2824,10 +3164,38 @@ fn rebase_empty_mode_confirmation(mode: RebaseEmptyMode) -> &'static str {
     }
 }
 
+fn rebase_todo_local_error(rows: &[RebaseTodoRow]) -> Option<String> {
+    if rows.is_empty() {
+        return Some("There are no commits to replay in this interactive rebase plan.".into());
+    }
+    let mut has_preceding_commit = false;
+    for (index, row) in rows.iter().enumerate() {
+        match row.action {
+            RebaseTodoAction::Drop => {}
+            RebaseTodoAction::Fixup | RebaseTodoAction::Squash => {
+                if !has_preceding_commit {
+                    return Some(format!(
+                        "{} at position {} must follow a commit that is kept, not dropped.",
+                        row.action.label(),
+                        index + 1
+                    ));
+                }
+            }
+            RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
+                has_preceding_commit = true;
+            }
+        }
+    }
+    None
+}
+
 fn rebase_pause_allows_skip(kind: RebasePauseKindView) -> bool {
     !matches!(
         kind,
-        RebasePauseKindView::Edit | RebasePauseKindView::Reword | RebasePauseKindView::Break
+        RebasePauseKindView::Edit
+            | RebasePauseKindView::Reword
+            | RebasePauseKindView::Squash
+            | RebasePauseKindView::Break
     )
 }
 
@@ -2836,6 +3204,7 @@ fn rebase_pause_slug(kind: RebasePauseKindView) -> &'static str {
         RebasePauseKindView::Conflict => "conflict",
         RebasePauseKindView::Edit => "edit",
         RebasePauseKindView::Reword => "reword",
+        RebasePauseKindView::Squash => "squash",
         RebasePauseKindView::Break => "break",
         RebasePauseKindView::EmptyCommit => "empty-commit",
         RebasePauseKindView::Other => "other",
@@ -2847,6 +3216,7 @@ fn rebase_pause_chip(kind: RebasePauseKindView) -> Option<&'static str> {
         RebasePauseKindView::Conflict => None,
         RebasePauseKindView::Edit => Some("Paused for edit"),
         RebasePauseKindView::Reword => Some("Paused for reword"),
+        RebasePauseKindView::Squash => Some("Paused for squash"),
         RebasePauseKindView::Break => Some("Paused at break"),
         RebasePauseKindView::EmptyCommit => Some("Empty commit stopped"),
         RebasePauseKindView::Other => None,
@@ -3262,6 +3632,339 @@ impl DesktopApp {
             .into_any_element()
     }
 
+    fn render_rebase_todo_editor(
+        &self,
+        editor: &RebaseTodoEditorState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current = self
+            .repository
+            .as_ref()
+            .and_then(|repository| repository.branch.head.clone())
+            .unwrap_or_else(|| "the current branch".to_owned());
+        let enabled = !self.working && !self.rebase_todo_loading;
+        let can_start = enabled && !editor.rows.is_empty();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(editor.rows.len());
+        for (index, row) in editor.rows.iter().enumerate() {
+            let action = row.action;
+            let (action_color, action_bg, action_border) = match action {
+                RebaseTodoAction::Pick => (GREEN, 0x102b1c, 0x245a34),
+                RebaseTodoAction::Reword => (ACCENT, 0x13233a, ACCENT),
+                RebaseTodoAction::Edit => (AMBER, 0x2a2214, 0x7a5a2f),
+                RebaseTodoAction::Squash => (0xc9a6ff, 0x241b36, 0x6e55a0),
+                RebaseTodoAction::Drop => (RED, 0x2a1518, 0x5b2a2f),
+                RebaseTodoAction::Fixup => (0xc9d1d9, 0x1c2430, BORDER),
+            };
+            let action_id = format!("rebase-todo-action-{index}");
+            let action_debug = action_id.clone();
+            let up_id = format!("rebase-todo-up-{index}");
+            let up_debug = up_id.clone();
+            let down_id = format!("rebase-todo-down-{index}");
+            let down_debug = down_id.clone();
+            let can_up = enabled && index > 0;
+            let can_down = enabled && index + 1 < editor.rows.len();
+            let row_bg = if action == RebaseTodoAction::Drop {
+                0x141a22
+            } else {
+                PANEL
+            };
+            rows.push(
+                div()
+                    .id(("rebase-todo-row", index))
+                    .debug_selector(move || format!("rebase-todo-row-{index}"))
+                    .w_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(row_bg))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(
+                        div()
+                            .id(action_id)
+                            .debug_selector(move || action_debug.clone())
+                            .flex_none()
+                            .w(px(68.))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(action_border))
+                            .bg(rgb(action_bg))
+                            .text_size(px(10.))
+                            .text_color(rgb(action_color))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cycle_rebase_todo_action(index, cx);
+                            }))
+                            .child(action.label()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(if action == RebaseTodoAction::Drop {
+                                        MUTED
+                                    } else {
+                                        TEXT
+                                    }))
+                                    .child(row.subject.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(MUTED))
+                                    .child(short_oid(&row.commit_oid)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(up_id)
+                            .debug_selector(move || up_debug.clone())
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(if can_up { PANEL_ALT } else { PANEL }))
+                            .text_size(px(10.))
+                            .text_color(rgb(if can_up { TEXT } else { MUTED }))
+                            .when(can_up, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_rebase_todo_row(index, -1, cx);
+                            }))
+                            .child("Up"),
+                    )
+                    .child(
+                        div()
+                            .id(down_id)
+                            .debug_selector(move || down_debug.clone())
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(if can_down { PANEL_ALT } else { PANEL }))
+                            .text_size(px(10.))
+                            .text_color(rgb(if can_down { TEXT } else { MUTED }))
+                            .when(can_down, |element| {
+                                element.cursor(CursorStyle::PointingHand)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.move_rebase_todo_row(index, 1, cx);
+                            }))
+                            .child("Down"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let list: AnyElement = if rows.is_empty() {
+            div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(TEXT))
+                        .child("No commits to replay onto the selected target."),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child("The current branch is already based on this target, or there are no pending commits."),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("rebase-todo-scroll")
+                .debug_selector(|| "rebase-todo-scroll".into())
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .rounded(px(8.))
+                .child(div().flex().flex_col().children(rows))
+                .into_any_element()
+        };
+
+        div()
+            .id("rebase-todo-editor")
+            .debug_selector(|| "rebase-todo-editor".into())
+            .flex_1()
+            .min_h(px(0.))
+            .p_3()
+            .flex()
+            .flex_col()
+            .child(
+                panel_style()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .min_w(px(0.))
+                                    .child(muted_label("INTERACTIVE REBASE"))
+                                    .child(
+                                        div()
+                                            .text_size(px(20.))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(format!(
+                                                "{current} → {}",
+                                                editor.target_name
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(MUTED))
+                                            .child(format!(
+                                                "{} pending commit(s) · empty-commit mode: {}",
+                                                editor.rows.len(),
+                                                rebase_empty_mode_label(self.rebase_empty_mode)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(999.))
+                                    .border_1()
+                                    .border_color(rgb(0x7a5a2f))
+                                    .bg(rgb(0x2a2214))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(AMBER))
+                                    .child("REWRITES HISTORY"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(0xc9d1d9))
+                            .whitespace_normal()
+                            .child("Actions: Pick replays a commit · Reword replays then asks for a new message in the rebase banner · Edit stops after replaying so you can edit and amend with Git or your own editor, then Continue · Squash folds into the previous commit and asks for a combined message · Drop omits it · Fixup folds into the previous commit and discards its message. Click an action badge to cycle it; Up/Down reorders."),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .whitespace_normal()
+                            .child("Reword and Squash pause for the message editor in the rebase banner. Start applies the plan with the selected empty-commit mode; Cancel leaves HEAD, the index, and the worktree unchanged."),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .whitespace_normal()
+                                    .child(if editor.rows.is_empty() {
+                                        "This branch has no commits to replay onto the selected target."
+                                    } else {
+                                        "Nothing runs until you start. Use Up/Down to change the replay order, or cycle an action badge."
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("rebase-todo-cancel-button")
+                                            .debug_selector(|| "rebase-todo-cancel-button".into())
+                                            .flex_none()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(BORDER))
+                                            .bg(rgb(PANEL_ALT))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(TEXT))
+                                            .when(enabled, |element| {
+                                                element.cursor(CursorStyle::PointingHand)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_rebase_todo(cx);
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("rebase-todo-start-button")
+                                            .debug_selector(|| "rebase-todo-start-button".into())
+                                            .flex_none()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(rgb(if can_start { ACCENT_DARK } else { 0x1b2a3f }))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(if can_start { 0xffffff } else { MUTED }))
+                                            .when(can_start, |element| {
+                                                element.cursor(CursorStyle::PointingHand)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_start_rebase_todo(cx);
+                                            }))
+                                            .child("Start interactive rebase"),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_welcome(&self) -> AnyElement {
         div()
             .flex_1()
@@ -3653,6 +4356,7 @@ impl DesktopApp {
         } else {
             div()
                 .id("branches-scroll")
+                .debug_selector(|| "branches-scroll".into())
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -3740,6 +4444,7 @@ impl DesktopApp {
             )
         };
         let full_name = target.full_name.clone();
+        let todo_full_name = target.full_name.clone();
         let selected_mode = self.rebase_empty_mode;
         let mut mode_buttons: Vec<AnyElement> = Vec::new();
         for mode in [
@@ -3829,22 +4534,54 @@ impl DesktopApp {
             )
             .child(
                 div()
-                    .id("rebase-branch-button")
-                    .debug_selector(|| "rebase-branch-button".into())
                     .flex_none()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
-                    .text_size(px(11.))
-                    .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
-                    .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_rebase_branch_confirmation(full_name.clone(), cx)
-                    }))
-                    .child("Rebase onto"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("rebase-branch-button")
+                            .debug_selector(|| "rebase-branch-button".into())
+                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_rebase_branch_confirmation(full_name.clone(), cx)
+                            }))
+                            .child("Rebase onto"),
+                    )
+                    .child(
+                        div()
+                            .id("rebase-todo-open")
+                            .debug_selector(|| "rebase-todo-open".into())
+                            .flex_1()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL_ALT))
+                            .text_size(px(11.))
+                            .text_color(rgb(if enabled { ACCENT } else { MUTED }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_open_rebase_todo(todo_full_name.clone(), cx)
+                            }))
+                            .child("Edit todo..."),
+                    ),
             )
             .into_any_element()
     }
@@ -6003,6 +6740,16 @@ impl DesktopApp {
                         "Rebase is paused at a reword step for {commit}; Git's message editor did not finish. The editor below starts with Git's prepared message. Edit it and select Apply message & continue to replace only this commit's message (its tree and author stay unchanged) and resume. Skip is hidden at reword stops because Git's --skip does not drop this commit."
                     )
                 }
+                (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Squash)) => {
+                    let commit = rebase_pause
+                        .and_then(|pause| pause.commit_oid.as_deref())
+                        .map(short_oid)
+                        .map(|oid| format!("commit {oid}"))
+                        .unwrap_or_else(|| "the current commit".to_owned());
+                    format!(
+                        "Rebase is paused at a squash step for {commit}; its changes are staged and Git's combined-message editor did not finish. Edit the prepared message below and select Apply message & continue to fold the staged changes into the previous commit with that message (the first commit's author is preserved) and resume. Lines starting with # are removed. Skip is hidden at squash stops because Git's --skip does not drop this commit."
+                    )
+                }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Break)) => {
                     "Rebase is paused at a break instruction. Inspect the repository, then Continue to resume. Skip is hidden at break stops because Git's --skip acts like Continue here.".to_owned()
                 }
@@ -6036,12 +6783,22 @@ impl DesktopApp {
                     .whitespace_normal()
                     .child(detail),
             );
-            if pause_kind == Some(RebasePauseKindView::Reword) {
-                column = column.child(self.render_reword_message_editor(window, cx));
+            if let Some(kind) = pause_kind.filter(|kind| {
+                matches!(
+                    kind,
+                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                )
+            }) {
+                column = column.child(self.render_pause_message_editor(kind, window, cx));
             }
             let continue_enabled = !self.working && conflict_count == 0;
             let action_enabled = !self.working;
-            let continue_label = if pause_kind == Some(RebasePauseKindView::Reword) {
+            let continue_label = if pause_kind.is_some_and(|kind| {
+                matches!(
+                    kind,
+                    RebasePauseKindView::Reword | RebasePauseKindView::Squash
+                )
+            }) {
                 "Apply message & continue".to_owned()
             } else {
                 format!("Continue {label}")
@@ -6185,11 +6942,24 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn render_reword_message_editor(
+    fn render_pause_message_editor(
         &self,
+        kind: RebasePauseKindView,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (heading, description, input_id) = match kind {
+            RebasePauseKindView::Squash => (
+                "SQUASH MESSAGE",
+                "Applying the message folds the staged squash changes into the previous commit and preserves that commit's author. Lines starting with # are removed.",
+                "squash-message-input",
+            ),
+            _ => (
+                "REWORD MESSAGE",
+                "Only the commit message is replaced. The commit's tree and author are preserved.",
+                "reword-message-input",
+            ),
+        };
         let editor = window.use_state(cx, |window, cx| {
             Editor::over(
                 self.reword_message_value.clone(),
@@ -6205,20 +6975,18 @@ impl DesktopApp {
             .flex()
             .flex_col()
             .gap_1()
-            .child(muted_label("REWORD MESSAGE"))
+            .child(muted_label(heading))
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
-                    .child(
-                        "Only the commit message is replaced. The commit's tree and author are preserved.",
-                    ),
+                    .child(description),
             )
             .child(
                 div()
-                    .id("reword-message-input")
-                    .debug_selector(|| "reword-message-input".into())
+                    .id(input_id)
+                    .debug_selector(move || input_id.into())
                     .key_context("TextInput")
                     .track_focus(&focus_handle)
                     .map(standard_actions(editor.clone()))
@@ -6647,9 +7415,12 @@ impl Render for DesktopApp {
         {
             root = root.child(self.render_operation_banner(operation, view, window, cx));
         }
-        root = root
-            .child(self.render_body(window, cx))
-            .child(self.render_status_bar());
+        if let Some(editor) = self.rebase_todo_editor.as_ref() {
+            root = root.child(self.render_rebase_todo_editor(editor, cx));
+        } else {
+            root = root.child(self.render_body(window, cx));
+        }
+        root = root.child(self.render_status_bar());
         root
     }
 }
@@ -7136,6 +7907,27 @@ mod tests {
         selections
     }
 
+    fn rebase_todo_actions(
+        app: &Entity<DesktopApp>,
+        cx: &VisualTestContext,
+    ) -> Vec<RebaseTodoAction> {
+        app_state(app, cx, |app| {
+            app.rebase_todo_editor
+                .as_ref()
+                .map(|editor| editor.rows.iter().map(|row| row.action).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    fn rebase_todo_subjects(app: &Entity<DesktopApp>, cx: &VisualTestContext) -> Vec<String> {
+        app_state(app, cx, |app| {
+            app.rebase_todo_editor
+                .as_ref()
+                .map(|editor| editor.rows.iter().map(|row| row.subject.clone()).collect())
+                .unwrap_or_default()
+        })
+    }
+
     /// Type a repository path into the GPUI editor and open it through the
     /// keybinding on Enter. Returns the opened repository snapshot.
     fn open_with_enter(
@@ -7175,9 +7967,10 @@ mod tests {
                     app.branches_loading,
                     app.history_loading,
                     app.diff_loading,
+                    app.rebase_todo_loading,
                 )
             });
-            if busy == (false, false, false, false, false) {
+            if busy == (false, false, false, false, false, false) {
                 return;
             }
             assert!(
@@ -11483,6 +12276,524 @@ mod tests {
                 .expect("read worktree after line batch unstage"),
             worktree_before,
             "line-level UI actions must not modify the worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_reorders_cycles_and_starts_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let initial_head = repository.head_oid();
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        let main_full_name = branches[main_index].full_name.clone();
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        let (error, editor, revision) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.rebase_todo_editor.clone(),
+                app.repository
+                    .as_ref()
+                    .map(|repository| repository.revision),
+            )
+        });
+        assert!(error.is_none(), "todo plan load failed: {error:?}");
+        assert_eq!(revision, Some(opened.revision));
+        let editor = editor.expect("todo editor after loading the plan");
+        assert_eq!(editor.target_name, "main");
+        assert_eq!(editor.target_full_name, main_full_name);
+        assert_eq!(
+            editor
+                .rows
+                .iter()
+                .map(|row| row.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["feature 1", "feature 2", "feature 3"]
+        );
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        assert!(cx.debug_bounds("rebase-todo-editor").is_some());
+        assert!(cx.debug_bounds("rebase-todo-row-0").is_some());
+        assert!(cx.debug_bounds("rebase-todo-action-0").is_some());
+        assert!(cx.debug_bounds("rebase-todo-start-button").is_some());
+        assert!(cx.debug_bounds("rebase-branch-button").is_none());
+
+        click(cx, "rebase-todo-cancel-button");
+        let (error, editor) = app_state(&app, cx, |app| {
+            (app.error.clone(), app.rebase_todo_editor.clone())
+        });
+        assert!(error.is_none());
+        assert!(editor.is_none(), "Cancel closes the todo editor");
+        assert_eq!(repository.head_oid(), initial_head);
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert!(cx.debug_bounds("rebase-todo-editor").is_none());
+
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ],
+            "reopening starts with fresh Pick instructions"
+        );
+        for expected in [
+            RebaseTodoAction::Reword,
+            RebaseTodoAction::Edit,
+            RebaseTodoAction::Squash,
+            RebaseTodoAction::Fixup,
+            RebaseTodoAction::Drop,
+            RebaseTodoAction::Pick,
+        ] {
+            click(cx, "rebase-todo-action-0");
+            assert_eq!(rebase_todo_actions(&app, cx)[0], expected);
+        }
+
+        for _ in 0..4 {
+            click(cx, "rebase-todo-action-0");
+        }
+        assert_eq!(rebase_todo_actions(&app, cx)[0], RebaseTodoAction::Fixup);
+        click(cx, "rebase-todo-start-button");
+        let (error, editor) = app_state(&app, cx, |app| {
+            (app.error.clone(), app.rebase_todo_editor.clone())
+        });
+        assert_eq!(
+            error.as_ref().map(|error| error.code.as_str()),
+            Some("invalid_input"),
+            "a leading Fixup is rejected locally"
+        );
+        assert!(editor.is_some(), "local validation keeps the editor open");
+        assert_eq!(repository.head_oid(), initial_head);
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert!(cx.debug_bounds("rebase-todo-editor").is_some());
+
+        click(cx, "rebase-todo-action-0");
+        click(cx, "rebase-todo-action-0");
+        click(cx, "rebase-todo-up-1");
+        assert_eq!(
+            rebase_todo_subjects(&app, cx),
+            vec!["feature 2", "feature 1", "feature 3"]
+        );
+        click(cx, "rebase-todo-down-0");
+        assert_eq!(
+            rebase_todo_subjects(&app, cx),
+            vec!["feature 1", "feature 2", "feature 3"]
+        );
+        click(cx, "rebase-todo-up-1");
+        assert_eq!(
+            rebase_todo_subjects(&app, cx),
+            vec!["feature 2", "feature 1", "feature 3"]
+        );
+        for _ in 0..4 {
+            click(cx, "rebase-todo-action-2");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Fixup
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor, selected_branch) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+                app.selected_branch.clone(),
+            )
+        });
+        assert!(error.is_none(), "todo plan start failed: {error:?}");
+        assert!(editor.is_none());
+        assert_eq!(selected_branch, None);
+        let view = view.expect("repository after todo plan");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(!view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 1\nfeature 2\nmain change\nbase",
+            "feature 2 is replayed first, feature 1 second, and feature 3 is folded into feature 1"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        for index in 1..=3 {
+            assert_eq!(
+                repository.git(&["show", &format!("HEAD:feature-{index}.txt")]),
+                format!("feature {index}")
+            );
+        }
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("rebase-todo-editor"), None);
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_reword_and_edit_pauses_via_gpui(cx: &mut TestAppContext) {
+        let repository = rebase_stack_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-action-0");
+        click(cx, "rebase-todo-action-1");
+        click(cx, "rebase-todo-action-1");
+        click(cx, "rebase-todo-action-2");
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Reword,
+                RebaseTodoAction::Edit,
+                RebaseTodoAction::Reword
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "starting a reword plan should open the reword pause without an error: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository paused at reword");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert!(view.branch.detached);
+        assert!(view.files.is_empty());
+        let pause = view.rebase_pause.as_ref().expect("reword pause detail");
+        assert_eq!(pause.kind, RebasePauseKindView::Reword);
+        assert_eq!(pause.subject.as_deref(), Some("feature 1"));
+        assert_eq!(pause.message.as_deref(), Some("feature 1"));
+        let seeded = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(seeded, "feature 1");
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("rebase-pause-reword").is_some());
+        assert!(cx.debug_bounds("reword-message-input").is_some());
+        assert!(cx.debug_bounds("rebase-todo-editor").is_none());
+
+        click(cx, "reword-message-input");
+        cx.simulate_keystrokes("end");
+        for _ in 0.."feature 1".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            ""
+        );
+        click(cx, "reword-message-input");
+        cx.simulate_input("First reword");
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            error.is_none(),
+            "a todo-driven reword followed by edit should stop cleanly: {error:?}"
+        );
+        let view = view.expect("repository paused at edit");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            view.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Edit)
+        );
+        assert!(view.files.is_empty());
+        assert!(view.branch.detached);
+        assert!(cx.debug_bounds("rebase-pause-edit").is_some());
+        assert!(cx.debug_bounds("reword-message-input").is_none());
+
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            error.is_none(),
+            "continuing through edit should open the next reword pause without a Git error: {error:?}"
+        );
+        let view = view.expect("repository paused at the second reword");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        let pause = view.rebase_pause.as_ref().expect("second reword detail");
+        assert_eq!(pause.kind, RebasePauseKindView::Reword);
+        assert_eq!(pause.subject.as_deref(), Some("feature 3"));
+        assert_eq!(pause.message.as_deref(), Some("feature 3"));
+        let seeded = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(seeded, "feature 3");
+        assert!(cx.debug_bounds("rebase-pause-reword").is_some());
+        assert!(cx.debug_bounds("reword-message-input").is_some());
+
+        click(cx, "reword-message-input");
+        cx.simulate_keystrokes("end");
+        for _ in 0.."feature 3".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        click(cx, "reword-message-input");
+        cx.simulate_input("Third reword");
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "final reword completion failed: {error:?}");
+        let view = view.expect("repository after completing the todo-driven rebase");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(!view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "Third reword\nfeature 2\nFirst reword\nmain change"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "5");
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            ""
+        );
+    }
+
+    #[gpui::test]
+    async fn rebase_todo_editor_squash_merges_commits_and_edits_combined_message_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = rebase_stack_ui_fixture();
+        let initial_head = repository.head_oid();
+        let original_second_oid = repository.git(&["rev-parse", "HEAD~1"]);
+        let main_oid = repository.git(&["rev-parse", "main"]);
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("feature"));
+        let branches = app_state(&app, cx, |app| app.branches.clone());
+        let main_index = branches
+            .iter()
+            .position(|branch| branch.name == "main")
+            .expect("main branch in list");
+        click(cx, leaked_selector("branch-row", main_index));
+        assert_idle(&app, cx);
+        click(cx, "rebase-todo-open");
+        assert_idle(&app, cx);
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+
+        for _ in 0..3 {
+            click(cx, "rebase-todo-action-0");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Squash,
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Pick
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        let (error, editor) = app_state(&app, cx, |app| {
+            (app.error.clone(), app.rebase_todo_editor.clone())
+        });
+        let error = error.expect("leading Squash must be rejected locally");
+        assert_eq!(error.code, "invalid_input");
+        assert!(
+            error.message.contains("Squash at position 1"),
+            "unexpected validation message: {}",
+            error.message
+        );
+        assert!(
+            editor.is_some(),
+            "local validation keeps the todo editor open"
+        );
+        assert_eq!(repository.head_oid(), initial_head);
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert!(cx.debug_bounds("rebase-todo-editor").is_some());
+
+        for _ in 0..3 {
+            click(cx, "rebase-todo-action-0");
+        }
+        for _ in 0..3 {
+            click(cx, "rebase-todo-action-1");
+        }
+        assert_eq!(
+            rebase_todo_actions(&app, cx),
+            vec![
+                RebaseTodoAction::Pick,
+                RebaseTodoAction::Squash,
+                RebaseTodoAction::Pick
+            ]
+        );
+        click(cx, "rebase-todo-start-button");
+        assert_idle(&app, cx);
+        let (error, view, editor) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.repository.clone(),
+                app.rebase_todo_editor.clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "starting a Squash plan should pause without a Git error: {error:?}"
+        );
+        assert!(editor.is_none());
+        let view = view.expect("repository paused at Squash");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert!(view.branch.detached);
+        assert_eq!(
+            view.files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path.as_str(),
+                        file.staged,
+                        file.unstaged,
+                        file.conflicted,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![("feature-2.txt", true, false, false)]
+        );
+        let pause = view.rebase_pause.as_ref().expect("Squash pause detail");
+        assert_eq!(pause.kind, RebasePauseKindView::Squash);
+        assert_eq!(pause.subject.as_deref(), Some("feature 1"));
+        assert_eq!(
+            pause.commit_oid.as_deref(),
+            Some(original_second_oid.as_str())
+        );
+        let prepared = pause
+            .message
+            .as_deref()
+            .expect("Squash pause carries Git's prepared combined message");
+        assert!(prepared.starts_with("# This is a combination of 2 commits."));
+        assert!(prepared.contains("feature 1"));
+        assert!(prepared.contains("feature 2"));
+        let seeded = app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone());
+        assert_eq!(seeded, prepared);
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            pause.commit_oid
+        );
+        assert!(cx.debug_bounds("operation-banner").is_some());
+        assert!(cx.debug_bounds("rebase-pause-squash").is_some());
+        assert!(cx.debug_bounds("rebase-pause-reword").is_none());
+        assert!(cx.debug_bounds("squash-message-input").is_some());
+        assert!(cx.debug_bounds("reword-message-input").is_none());
+        assert!(cx.debug_bounds("skip-rebase-button").is_none());
+        assert!(cx.debug_bounds("keep-empty-rebase-button").is_none());
+        assert!(cx.debug_bounds("continue-rebase-button").is_some());
+        let paused_head = repository.head_oid();
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1"]),
+            "A  feature-2.txt"
+        );
+
+        app.update(cx, |app, cx| {
+            app.reword_message_value.update(cx, |value, cx| {
+                value.clear();
+                cx.notify();
+            });
+            cx.notify();
+        });
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        let error = error.expect("an empty Squash message must be rejected locally");
+        assert_eq!(error.code, "invalid_input");
+        assert_eq!(error.message, "Squash message must not be empty");
+        let view = view.expect("repository remains at the Squash pause");
+        assert_eq!(view.operation, Some(RepositoryOperationView::Rebase));
+        assert_eq!(
+            view.rebase_pause.as_ref().map(|pause| pause.kind),
+            Some(RebasePauseKindView::Squash)
+        );
+        assert_eq!(
+            repository.head_oid(),
+            paused_head,
+            "empty-message validation must not touch Git"
+        );
+        assert!(cx.debug_bounds("squash-message-input").is_some());
+
+        click(cx, "squash-message-input");
+        cx.simulate_input("Squashed feature one and two");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            "Squashed feature one and two"
+        );
+        click(cx, "continue-rebase-button");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(
+            error.is_none(),
+            "applying the Squash message failed: {error:?}"
+        );
+        let view = view.expect("repository after completing the Squash rebase");
+        assert_eq!(view.operation, None);
+        assert_eq!(view.rebase_pause, None);
+        assert_eq!(view.branch.head.as_deref(), Some("feature"));
+        assert!(!view.branch.detached);
+        assert!(view.files.is_empty());
+        assert_eq!(cx.debug_bounds("operation-banner"), None);
+        assert_eq!(cx.debug_bounds("squash-message-input"), None);
+        assert_eq!(
+            repository.git(&["log", "-4", "--format=%s"]),
+            "feature 3\nSquashed feature one and two\nmain change\nbase"
+        );
+        assert_eq!(repository.git(&["rev-list", "--count", "HEAD"]), "4");
+        for index in 1..=3 {
+            assert_eq!(
+                repository.git(&["show", &format!("HEAD:feature-{index}.txt")]),
+                format!("feature {index}")
+            );
+        }
+        assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
+        assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.reword_message_value.read(cx).clone()),
+            "",
+            "completing the Squash rebase clears the shared message draft"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.reword_message_target.clone()),
+            None
         );
     }
 }

@@ -1,3 +1,27 @@
+
+# sponsored placement
+
+# 赞助位
+
+## This project is sponsored by UFLY AI.
+
+## 本项目由UFLY AI赞助支持 
+
+[UFLY AI](https://uflyai.com/register?aff=S5354RMSS46W)
+
+- 0.05x deppseek v4.1-flash-1214. value for money.
+- 0.15x deppseek v4.1-flash-1214. The official transit station is upstream.
+- 0.1x GLM The official transit station is upstream.
+- 0.09x GPT Benefits Group.
+- 0.13x GPT value for money.
+- 0.19x GPT company.
+- 0.29x Grok value for money.
+- 0.45x Gemini company.
+- 0.6x Gemini company, Ultra-High Cache.
+- 0.7x Kiro Ultra-High Cache.
+- 1x GPT image generated.
+- 1.5x Claude Code Max
+
 # Desktop Rust
 
 A native **Rust + GPUI 0.3** rewrite workspace for a GitHub Desktop-compatible Git client.
@@ -9,7 +33,7 @@ worktree changes, commit, amend, local branch create/switch/delete, and merging
 local branches, starting rebase/cherry-pick/revert operations, and resuming
 paused merge, rebase, cherry-pick, and revert operations with conflict
 continue/skip/quit/abort via a Rust application service, a Git CLI adapter, and
-a native GPUI desktop view.
+a native GPUI desktop view, including an in-app interactive rebase todo editor.
 
 There is **no WebView, Tauri, Electron, browser runtime, Node.js/npm toolchain,
 or TypeScript UI** in the desktop delivery path. The desktop binary, the view,
@@ -26,7 +50,7 @@ and the business logic are all Rust. See
 - [x] File-level, hunk-level, and changed-line stage/unstage, including multi-hunk and multi-line selection applied as one patch, with a stale-diff fingerprint guard, safe discard of unstaged changes, commit, amend, optimistic revision checks, and write serialisation
 - [x] Local branch create-and-switch, switch, safe delete with confirmation, and branch-name validation
 - [x] Merge local branch; detect paused merge/rebase/cherry-pick/revert state; mark conflicts resolved and use confirmed Continue, Skip (not merge), Quit, and Abort controls; cherry-pick `--allow-empty` for initially empty commits; classify rebase conflict/edit/reword/break/empty pauses with tailored banner guidance, edit a paused reword message in-app, and explicitly keep an empty commit
-- [x] Start Rebase onto a local branch with `--empty=drop|keep|stop` handling (clean cherry-picks are reapplied), Cherry-pick a selected non-merge commit or contiguous non-merge first-parent range, or Revert a selected commit, with inline confirmation
+- [x] Start Rebase onto a local branch with `--empty=drop|keep|stop` handling (clean cherry-picks are reapplied), an in-app interactive todo editor with Pick/Reword/Edit/Squash/Fixup/Drop actions and reordering, Cherry-pick a selected non-merge commit or contiguous non-merge first-parent range, or Revert a selected commit, with inline confirmation
 - [x] Conflict view with base/ours/theirs index stages, read-only `git diff --cc` combined diff, binary and missing-stage notes, and an advisory leftover-conflict-marker warning
 - [x] Take ours / Take theirs conflict actions with confirmation; they only replace the worktree and leave the index unmerged until Mark resolved
 - [x] In-app text editing of conflicted worktree files with confirmed Save changes, draft discard, stale-content protection, and unsaved-draft guards
@@ -165,6 +189,23 @@ it as an **Empty commit stopped** and you can still choose Keep or Continue.
 
 The rebase banner reports the pause reason, with conflicts taking precedence:
 
+For an interactive plan, select a non-current local branch and choose
+**Edit todo...** next to **Rebase onto**. The app reads the pending commits for
+`target..HEAD` oldest-to-newest (1–50), lists each with an action badge, and
+lets you cycle **Pick → Reword → Edit → Squash → Fixup → Drop** and move rows with
+**Up**/**Down**. **Cancel** closes the editor without running Git. **Start
+interactive rebase** validates the todo against a fresh linear commit list,
+then runs `git rebase --interactive` with the ordered plan installed through
+`GIT_SEQUENCE_EDITOR`; the selected Drop/Keep/Stop empty-commit mode and
+`--reapply-cherry-picks` are applied too. Each **Reword** pauses for the message
+editor with Git's prepared message, and each **Squash** pauses for the combined
+message (consecutive `squash` instructions are grouped by Git into one message
+pause). **Edit** leaves a normal edit pause; conflicts and other stops use the
+operation banner. The plan editor rejects merge or non-linear pending histories,
+more than 50 commits, missing or duplicated commit ids, and a **Fixup** or
+**Squash** without a preceding kept commit. A plan with every commit set to
+**Drop** moves the branch to the target.
+
 - **Conflict**: resolve conflicted files, **Mark resolved**, then Continue.
   Continue stays disabled while any conflict remains.
 - **Paused for edit**: an interactive `edit` step already applied the commit at
@@ -177,6 +218,15 @@ The rebase banner reports the pause reason, with conflicts taking precedence:
   select **Apply message & continue** to replace only the commit message (the
   commit's tree and author stay unchanged) and resume. The draft survives a
   refresh of the same pause.
+- **Paused for squash**: Git has staged the squash result. The in-app
+  **SQUASH MESSAGE** editor starts with Git's prepared combined message (the
+  `#` comment lines are removed when applied); edit it and select **Apply
+  message & continue** to fold the staged changes into the previous commit,
+  preserve the first commit's author, and resume. The draft survives a refresh
+  of the same pause. Consecutive `squash` instructions pause once for the whole
+  group. At a squash stop Skip is hidden; if a squash commit conflicts, resolve
+  it and **Mark resolved** to reach this message editor, and use Abort to
+  restore the pre-rebase branch.
 - **Empty commit stopped**: there is no conflict and nothing staged. Continue
   or Skip drops the empty commit and continues. **Keep empty & continue**
   creates an empty commit from the stopped commit's message and author, then
@@ -184,13 +234,16 @@ The rebase banner reports the pause reason, with conflicts taking precedence:
 - **Other**: for example, a resolved conflict with staged changes waiting for
   Continue, which the generic banner explains.
 
-`Stop` commonly returns Git's non-zero empty-commit exit; the app shows that
-Git error and the paused rebase banner together, with nothing committed until
-you choose. The app does not start an interactive rebase or edit a todo list.
-It recognizes `edit`, `reword`, and `break` pauses left by an interactive
-rebase started with Git CLI, and uses Git's state files to distinguish them
-from conflicts and automatic empty-commit stops. At a reword pause, the banner
-provides the message editor and the `Apply message & continue` action.
+`Stop` commonly returns Git's non-zero empty-commit exit. The classic **Rebase
+onto** flow shows that Git error and the paused rebase banner together, while
+an app-started interactive plan returns the paused view directly; in both cases
+nothing is committed until you choose. The app recognizes `edit`, `reword`,
+`squash`, and `break` pauses from interactive rebases started here or with Git
+CLI and uses Git's state files to distinguish them from conflicts and automatic
+empty-commit stops. At a reword or squash pause, the banner provides the
+message editor and the **Apply message & continue** action. At an edit stop
+there is still no generic in-app file editor or amend action; use Git CLI or
+your own editor for those changes.
 
 For a Cherry-pick range, click one commit normally and then **Shift-click**
 another commit in the same history list. The selected endpoints and every
@@ -275,18 +328,25 @@ is rejected by Git and reported in the UI.
 The app starts a normal local merge (fast-forward or a clean merge commit),
 rebase of the current branch onto a local branch, Cherry-pick of one commit or
 a contiguous non-merge first-parent range, and single-commit Revert. It does
-not implement squash, no-commit merge, arbitrary Cherry-pick OID lists, ranges
+not implement no-commit merge, arbitrary Cherry-pick OID lists, ranges
 across merge commits, multi-commit Revert ranges, a mainline-parent choice for
 merge commits, or arbitrary rebase/revert targets. Continue, Skip (for rebase,
 cherry-pick, and revert), Quit, and Abort are available when Git has paused one
 of the four operations.
-The app only starts non-interactive rebases. It recognizes `edit`, `reword`,
-and `break` pauses from an interactive rebase started elsewhere, but it has no
-todo-list editor and no generic in-app editor or amend action for non-conflict
-files at an `edit` stop; use Git CLI or your own editor for those changes.
+The app starts both ordinary non-interactive rebases and interactive plans from
+the in-app todo editor (Pick, Reword, Edit, Squash, Fixup, Drop and Up/Down
+reordering). The todo editor does not expose `break`, `exec`, `label`, `reset`,
+a generic in-app file editor or amend action for non-conflict files at an
+`edit` stop, merge commits/non-linear pending histories, or more than 50
+commits; use Git CLI or your own editor for those changes. Ordinary rebase
+targets remain local branches only.
 Reword messages are edited in the banner; `Apply message & continue` uses
 `--amend --only` so it changes the message without absorbing staged content
-or changing the author. It does not expose `--keep-redundant-commits`.
+or changing the author. Squash messages use `git commit --amend --file -`
+without `--only`, absorbing the staged squash result into the previous commit
+while preserving that commit's author; `--cleanup=strip` removes `#` comment
+lines from Git's prepared combined message. It does not expose
+`--keep-redundant-commits`.
 `--allow-empty` is exposed only at
 Cherry-pick start and only preserves commits that were already empty. `Mark
 resolved` only stages the current worktree content; it never
@@ -388,6 +448,31 @@ or desktop automation. Covered flows:
   message is rejected locally without touching Git, the draft survives
   **Refresh**, and **Apply message & continue** replaces the reworded subject
   and completes the rebase
+- Choose **Edit todo...** for a selected local target; verify the editor lists
+  pending commits oldest-first, Cancel leaves HEAD/index/worktree unchanged,
+  and each action badge cycles through Pick, Reword, Edit, Squash, Fixup, Drop
+  and back. Verify a leading Fixup is rejected locally without running Git, Up/Down
+  reorders rows, and Start applies a reordered Pick/reorder/Fixup plan to the
+  expected final subjects, tree contents, and clean branch state
+- Start an in-app todo plan with Reword → Edit → Reword; verify Start returns a
+  Reword pause (no Git error), **Apply message & continue** reaches the Edit
+  pause, Continue reaches the second Reword pause, and applying its message
+  completes with both reworded subjects, the editable middle commit, and the
+  updated branch
+- In the todo editor choose **Squash** for a middle commit and verify a leading
+  Squash is rejected locally without running Git. Start a Pick → Squash → Pick
+  plan; verify the **Paused for squash** banner shows **SQUASH MESSAGE** seeded
+  with Git's combined message and no Skip button, an empty message is rejected
+  locally, and **Apply message & continue** folds the staged changes into the
+  previous commit with the edited message, completes the remaining Pick, and
+  leaves the expected subjects, file contents, clean worktree, and branch
+- Real-repository rebase-todo tests verify pending-plan order and OID-list
+  validation (empty, missing, duplicate, leading Fixup/Squash, merge history),
+  reorder plus Drop, Fixup folding, the Reword/Edit/Reword pause chain,
+  separated and consecutive Squash groups (including custom messages,
+  author/tree preservation, grouped pause behavior), a Squash conflict resolved
+  through Mark resolved into the message pause, and selected
+  `--empty=keep|stop` behavior through the interactive plan
 - Select a commit in another branch's history and confirm **Cherry-pick**;
   select an older current-branch commit and confirm **Revert**; verify each new
   commit, history reload, and that the source branch is unchanged

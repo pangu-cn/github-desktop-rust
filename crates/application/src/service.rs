@@ -7,17 +7,19 @@ use ghd_contracts::{
     DiffLineKindView, FileDiffView, RebasePauseView, RepositoryOperationView, RepositoryView,
 };
 use ghd_domain::{
-    BranchKind, ConflictStage, DiffLineSelection, FileChange, FileChangeKind, GitPath,
-    RebaseEmptyMode, RebasePause, RebasePauseKind, RepositoryId, RepositoryOperation,
-    RepositoryRoot, WorkingDirectoryStatus,
+    BranchKind, BranchRef, CommitSummary, ConflictStage, DiffLineSelection, FileChange,
+    FileChangeKind, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind, RebaseTodoAction,
+    RebaseTodoInstruction, RepositoryId, RepositoryOperation, RepositoryRoot,
+    WorkingDirectoryStatus,
 };
 use uuid::Uuid;
 
-use crate::{AppError, GitEngine, RepositoryCoordinator, RepositoryWriteGuard};
+use crate::{AppError, GitEngine, GitError, RepositoryCoordinator, RepositoryWriteGuard};
 
 const DEFAULT_HISTORY_LIMIT: u32 = 50;
 const MAX_HISTORY_LIMIT: u32 = 200;
 const MAX_CHERRY_PICK_RANGE: usize = 50;
+const MAX_REBASE_TODO_COMMITS: usize = 50;
 
 #[derive(Clone)]
 struct RepositoryRecord {
@@ -916,44 +918,108 @@ impl RepositoryService {
         let context = self
             .lock_and_validate(repository_id, expected_revision)
             .await?;
-        if context.status.branch.unborn {
-            return Err(AppError::InvalidInput {
-                field: "branch",
-                message: "create a first commit before rebasing".into(),
-            });
-        }
-        if context.status.branch.detached {
-            return Err(AppError::InvalidInput {
-                field: "branch",
-                message: "check out a branch before rebasing".into(),
-            });
-        }
         if let Some(operation) = self.engine.operation_state(&context.root).await? {
             return Err(operation_in_progress_error(operation, "start a rebase"));
         }
         let branches = self.engine.branches(&context.root).await?;
-        let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
-            return Err(AppError::InvalidInput {
-                field: "branch",
-                message: "the local branch no longer exists; refresh and try again".into(),
-            });
-        };
-        if branch.kind != BranchKind::Local {
-            return Err(AppError::InvalidInput {
-                field: "branch",
-                message: "only local branches can be used as rebase targets".into(),
-            });
-        }
-        if branch.is_head || context.status.branch.head.as_deref() == Some(short_name) {
-            return Err(AppError::InvalidInput {
-                field: "branch",
-                message: "cannot rebase a branch onto itself".into(),
-            });
-        }
+        validate_rebase_target(&context.status, &branches, full_name, short_name)?;
         self.engine
             .rebase_branch(&context.root, short_name, empty_mode)
             .await?;
         self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Read the pending commits for an in-app interactive rebase todo editor.
+    pub async fn rebase_todo_plan(
+        &self,
+        repository_id: &str,
+        full_name: &str,
+    ) -> Result<Vec<CommitSummaryView>, AppError> {
+        let short_name = local_branch_short_name(full_name)?;
+        let root = self.repository_root(&RepositoryId::new(repository_id))?;
+        let status = self.engine.status(&root).await?;
+        if let Some(operation) = self.engine.operation_state(&root).await? {
+            return Err(operation_in_progress_error(
+                operation,
+                "edit an interactive rebase plan",
+            ));
+        }
+        let branches = self.engine.branches(&root).await?;
+        validate_rebase_target(&status, &branches, full_name, short_name)?;
+        let commits = self.load_rebase_todo_commits(&root, short_name).await?;
+        Ok(commits.iter().map(CommitSummaryView::from_commit).collect())
+    }
+
+    /// Start an interactive rebase using an application-provided ordered plan.
+    ///
+    /// The OID set must match the fresh `target..HEAD` commit list exactly;
+    /// order and actions are the user's choice. A Git stop for conflicts,
+    /// `edit`, `reword`, or `--empty=stop` leaves a paused rebase and is
+    /// published as the normal repository view instead of being reported as a
+    /// failed start.
+    pub async fn rebase_interactive(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        full_name: &str,
+        empty_mode: RebaseEmptyMode,
+        todo: &[RebaseTodoInstruction],
+    ) -> Result<RepositoryView, AppError> {
+        if todo.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "todo",
+                message: "choose at least one commit for the interactive rebase".into(),
+            });
+        }
+        let short_name = local_branch_short_name(full_name)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(
+                operation,
+                "start an interactive rebase",
+            ));
+        }
+        let branches = self.engine.branches(&context.root).await?;
+        validate_rebase_target(&context.status, &branches, full_name, short_name)?;
+        let commits = self
+            .load_rebase_todo_commits(&context.root, short_name)
+            .await?;
+        validate_rebase_todo_instructions(&commits, todo)?;
+        let result = self
+            .engine
+            .rebase_interactive(&context.root, short_name, empty_mode, todo)
+            .await;
+        if let Err(error) = result
+            && self.engine.operation_state(&context.root).await?
+                != Some(RepositoryOperation::Rebase)
+        {
+            return Err(error.into());
+        }
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    async fn load_rebase_todo_commits(
+        &self,
+        root: &RepositoryRoot,
+        short_name: &str,
+    ) -> Result<Vec<CommitSummary>, AppError> {
+        let limit = u32::try_from(MAX_REBASE_TODO_COMMITS + 1).unwrap_or(u32::MAX);
+        let commits = self
+            .engine
+            .rebase_todo_commits(root, short_name, limit)
+            .await?;
+        if commits.len() > MAX_REBASE_TODO_COMMITS {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: format!(
+                    "interactive rebase supports at most {MAX_REBASE_TODO_COMMITS} commits in one plan"
+                ),
+            });
+        }
+        validate_rebase_todo_commits(&commits)?;
+        Ok(commits)
     }
 
     /// Start a cherry-pick of one existing commit onto the current branch.
@@ -1165,10 +1231,43 @@ impl RepositoryService {
                 count: conflict_count,
             });
         }
-        self.engine
+        let result = self
+            .engine
             .continue_operation(&context.root, operation)
-            .await?;
+            .await;
+        if operation == RepositoryOperation::Rebase {
+            self.finish_rebase_continuation(&context, result).await?;
+        } else {
+            result?;
+        }
         self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    async fn finish_rebase_continuation(
+        &self,
+        context: &WriteContext,
+        result: Result<(), GitError>,
+    ) -> Result<(), AppError> {
+        if let Err(error) = result {
+            if self.engine.operation_state(&context.root).await?
+                == Some(RepositoryOperation::Rebase)
+            {
+                let pause = self.engine.rebase_pause_state(&context.root).await?;
+                if pause.as_ref().is_some_and(|pause| {
+                    matches!(
+                        pause.kind,
+                        RebasePauseKind::Reword | RebasePauseKind::Squash
+                    )
+                }) {
+                    let status = self.engine.status(&context.root).await?;
+                    if status.files.iter().all(|file| !file.conflicted) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Keep the commit at a clean empty-commit rebase stop, then continue.
@@ -1212,7 +1311,8 @@ impl RepositoryService {
                 count: conflict_count,
             });
         }
-        self.engine.keep_empty_rebase_commit(&context.root).await?;
+        let result = self.engine.keep_empty_rebase_commit(&context.root).await;
+        self.finish_rebase_continuation(&context, result).await?;
         self.publish_snapshot(&context.id, &context.root).await
     }
 
@@ -1266,9 +1366,71 @@ impl RepositoryService {
         self.engine
             .amend_reword_commit(&context.root, message)
             .await?;
-        self.engine
+        let result = self
+            .engine
             .continue_operation(&context.root, RepositoryOperation::Rebase)
+            .await;
+        self.finish_rebase_continuation(&context, result).await?;
+        self.publish_snapshot(&context.id, &context.root).await
+    }
+
+    /// Complete a paused squash step using the edited combined message, then
+    /// continue the remaining rebase todo.
+    ///
+    /// The message is trimmed and must not be empty. This use case is only
+    /// available while Git is paused at `RebasePauseKind::Squash` with no
+    /// unresolved conflicts. Git has already applied the first commit of the
+    /// combination and staged the squashed changes; the adapter folds that
+    /// staged result and the message into HEAD while preserving HEAD's author.
+    /// A later conflict or message-edit stop is returned as a normal paused
+    /// step, otherwise the remaining todo completes.
+    pub async fn squash_paused_commit(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        message: &str,
+    ) -> Result<RepositoryView, AppError> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(AppError::InvalidInput {
+                field: "message",
+                message: "squash message must not be empty".into(),
+            });
+        }
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
             .await?;
+        require_operation(
+            self.engine.operation_state(&context.root).await?,
+            Some(RepositoryOperation::Rebase),
+            "apply the squash message",
+        )?;
+        let pause = self.engine.rebase_pause_state(&context.root).await?;
+        if pause.as_ref().map(|pause| pause.kind) != Some(RebasePauseKind::Squash) {
+            return Err(AppError::InvalidInput {
+                field: "operation",
+                message: "a combined message can only be applied at a paused squash step".into(),
+            });
+        }
+        let conflict_count = context
+            .status
+            .files
+            .iter()
+            .filter(|change| change.conflicted)
+            .count();
+        if conflict_count > 0 {
+            return Err(AppError::ConflictedChanges {
+                count: conflict_count,
+            });
+        }
+        self.engine
+            .complete_squash_commit(&context.root, message)
+            .await?;
+        let result = self
+            .engine
+            .continue_operation(&context.root, RepositoryOperation::Rebase)
+            .await;
+        self.finish_rebase_continuation(&context, result).await?;
         self.publish_snapshot(&context.id, &context.root).await
     }
 
@@ -1354,16 +1516,24 @@ impl RepositoryService {
                 .is_some_and(|pause| {
                     matches!(
                         pause.kind,
-                        RebasePauseKind::Edit | RebasePauseKind::Reword | RebasePauseKind::Break
+                        RebasePauseKind::Edit
+                            | RebasePauseKind::Reword
+                            | RebasePauseKind::Squash
+                            | RebasePauseKind::Break
                     )
                 })
         {
             return Err(AppError::InvalidInput {
                 field: "operation",
-                message: "skip is unavailable at an edit, reword, or break rebase pause because Git's --skip does not drop the current commit there; use Continue or Abort".into(),
+                message: "skip is unavailable at an edit, reword, squash, or break rebase pause because Git's --skip does not drop the current commit there; use Continue or Abort".into(),
             });
         }
-        self.engine.skip_operation(&context.root, operation).await?;
+        let result = self.engine.skip_operation(&context.root, operation).await;
+        if operation == RepositoryOperation::Rebase {
+            self.finish_rebase_continuation(&context, result).await?;
+        } else {
+            result?;
+        }
         self.publish_snapshot(&context.id, &context.root).await
     }
 
@@ -1695,6 +1865,120 @@ fn local_branch_short_name(full_name: &str) -> Result<&str, AppError> {
     Ok(name)
 }
 
+fn validate_rebase_target(
+    status: &WorkingDirectoryStatus,
+    branches: &[BranchRef],
+    full_name: &str,
+    short_name: &str,
+) -> Result<(), AppError> {
+    if status.branch.unborn {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "create a first commit before rebasing".into(),
+        });
+    }
+    if status.branch.detached {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "check out a branch before rebasing".into(),
+        });
+    }
+    let Some(branch) = branches.iter().find(|branch| branch.full_name == full_name) else {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "the local branch no longer exists; refresh and try again".into(),
+        });
+    };
+    if branch.kind != BranchKind::Local {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "only local branches can be used as rebase targets".into(),
+        });
+    }
+    if branch.is_head || status.branch.head.as_deref() == Some(short_name) {
+        return Err(AppError::InvalidInput {
+            field: "branch",
+            message: "cannot rebase a branch onto itself".into(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_rebase_todo_commits(commits: &[CommitSummary]) -> Result<(), AppError> {
+    for (index, commit) in commits.iter().enumerate() {
+        if commit.parent_oids.len() > 1 || (index > 0 && commit.parent_oids.len() != 1) {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "interactive rebase supports only a linear history without merge commits"
+                    .into(),
+            });
+        }
+        if index > 0
+            && commit.parent_oids.first().map(String::as_str)
+                != Some(commits[index - 1].oid.as_str())
+        {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message:
+                    "the pending rebase commits do not form a contiguous first-parent chain; refresh and try again"
+                        .into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_rebase_todo_instructions(
+    commits: &[CommitSummary],
+    todo: &[RebaseTodoInstruction],
+) -> Result<(), AppError> {
+    let mut planned = todo
+        .iter()
+        .map(|instruction| instruction.commit_oid.as_str())
+        .collect::<Vec<_>>();
+    planned.sort_unstable();
+    let mut actual = commits
+        .iter()
+        .map(|commit| commit.oid.as_str())
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    if planned != actual {
+        return Err(AppError::InvalidInput {
+            field: "todo",
+            message: "the rebase plan must contain every pending commit exactly once; refresh the plan and try again"
+                .into(),
+        });
+    }
+
+    let mut has_preceding_commit = false;
+    for instruction in todo {
+        match instruction.action {
+            RebaseTodoAction::Drop => {}
+            RebaseTodoAction::Fixup | RebaseTodoAction::Squash => {
+                if !has_preceding_commit {
+                    return Err(AppError::InvalidInput {
+                        field: "todo",
+                        message: match instruction.action {
+                            RebaseTodoAction::Fixup => {
+                                "a fixup instruction must follow a commit that is kept, not dropped"
+                            }
+                            RebaseTodoAction::Squash => {
+                                "a squash instruction must follow a commit that is kept, not dropped"
+                            }
+                            _ => unreachable!("matched only fixup and squash above"),
+                        }
+                        .into(),
+                    });
+                }
+            }
+            RebaseTodoAction::Pick | RebaseTodoAction::Reword | RebaseTodoAction::Edit => {
+                has_preceding_commit = true
+            }
+        }
+    }
+    Ok(())
+}
+
 fn operation_in_progress_error(operation: RepositoryOperation, action: &str) -> AppError {
     AppError::InvalidInput {
         field: "operation",
@@ -1973,6 +2257,25 @@ mod tests {
             Ok(())
         }
 
+        async fn rebase_todo_commits(
+            &self,
+            _root: &RepositoryRoot,
+            _name: &str,
+            _limit: u32,
+        ) -> Result<Vec<CommitSummary>, GitError> {
+            Ok(Vec::new())
+        }
+
+        async fn rebase_interactive(
+            &self,
+            _root: &RepositoryRoot,
+            _name: &str,
+            _empty_mode: RebaseEmptyMode,
+            _todo: &[RebaseTodoInstruction],
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
         async fn rebase_pause_state(
             &self,
             _root: &RepositoryRoot,
@@ -1985,6 +2288,14 @@ mod tests {
         }
 
         async fn amend_reword_commit(
+            &self,
+            _root: &RepositoryRoot,
+            _message: &str,
+        ) -> Result<(), GitError> {
+            Ok(())
+        }
+
+        async fn complete_squash_commit(
             &self,
             _root: &RepositoryRoot,
             _message: &str,

@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use ghd_domain::{
     BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, DiffLineSelection,
-    FileDiff, GitPath, RebaseEmptyMode, RebasePause, RepositoryKey, RepositoryOperation,
-    RepositoryRoot, WorkingDirectoryStatus,
+    FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebaseTodoInstruction, RepositoryKey,
+    RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
 };
 use std::path::Path;
 
@@ -166,6 +166,33 @@ pub trait GitEngine: Send + Sync {
         empty_mode: RebaseEmptyMode,
     ) -> Result<(), GitError>;
 
+    /// List the commits in `target..HEAD` from oldest to newest for an
+    /// interactive rebase plan, capped at `limit`. Implementations must not
+    /// filter by patch equivalence because the interactive path reapplies
+    /// clean cherry-picks. The application rejects merge commits and
+    /// non-linear histories before presenting or executing a plan.
+    async fn rebase_todo_commits(
+        &self,
+        root: &RepositoryRoot,
+        name: &str,
+        limit: u32,
+    ) -> Result<Vec<CommitSummary>, GitError>;
+
+    /// Run `git rebase --interactive` using the app-provided ordered plan.
+    ///
+    /// The adapter installs the plan through `GIT_SEQUENCE_EDITOR`, passes the
+    /// selected `--empty` mode with `--reapply-cherry-picks`, and preserves
+    /// Git's normal conflict/edit/reword/squash stops. Reword and Squash steps
+    /// must pause for the application's message editor instead of
+    /// auto-accepting Git's prepared message.
+    async fn rebase_interactive(
+        &self,
+        root: &RepositoryRoot,
+        name: &str,
+        empty_mode: RebaseEmptyMode,
+        todo: &[RebaseTodoInstruction],
+    ) -> Result<(), GitError>;
+
     /// Best-effort classification of a paused rebase from Git's state files.
     /// Returns `None` when no rebase state is present. Conflict precedence is
     /// applied by the application, which has the fresh status.
@@ -185,6 +212,18 @@ pub trait GitEngine: Send + Sync {
     /// validates that Git is stopped at a reword pause and that the message is
     /// non-empty before calling this method.
     async fn amend_reword_commit(
+        &self,
+        root: &RepositoryRoot,
+        message: &str,
+    ) -> Result<(), GitError>;
+
+    /// Complete a paused squash combination: replace HEAD (the first commit
+    /// of the combination) with a commit containing the staged squash result
+    /// and the edited combined message, preserving HEAD's author, then leave
+    /// the rebase paused for the subsequent Continue. The application
+    /// validates that Git is stopped at a squash pause and that the message is
+    /// non-empty before calling this method.
+    async fn complete_squash_commit(
         &self,
         root: &RepositoryRoot,
         message: &str,

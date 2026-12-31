@@ -7,8 +7,8 @@ use ghd_application::{GitEngine, GitError};
 use ghd_domain::{
     BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent,
     DiffLineSelection, FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind,
-    RepositoryKey, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
-    contains_conflict_markers,
+    RebaseTodoAction, RebaseTodoInstruction, RepositoryKey, RepositoryOperation, RepositoryRoot,
+    WorkingDirectoryStatus, contains_conflict_markers,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -166,6 +166,18 @@ impl GitCliEngine {
             });
         }
         Ok(())
+    }
+
+    async fn rebase_remaining_needs_message_editor(
+        &self,
+        root: &RepositoryRoot,
+    ) -> Result<bool, GitError> {
+        let git_dir = self.absolute_git_dir(root).await?;
+        let todo = read_rebase_metadata(&git_dir.join("rebase-merge"), "git-rebase-todo")
+            .unwrap_or_default();
+        Ok(todo
+            .lines()
+            .any(|line| matches!(line.split_whitespace().next(), Some("reword" | "squash"))))
     }
 }
 
@@ -558,10 +570,6 @@ impl GitEngine for GitCliEngine {
         }
 
         let message = read_rebase_metadata(&merge_dir, "message");
-        let subject = message
-            .as_deref()
-            .and_then(|message| message.lines().next().map(str::trim).map(str::to_owned))
-            .filter(|subject| !subject.is_empty());
         let commit_oid = read_rebase_metadata(&merge_dir, "stopped-sha");
         let done = read_rebase_metadata(&merge_dir, "done").unwrap_or_default();
         let last_command = done
@@ -571,7 +579,11 @@ impl GitEngine for GitCliEngine {
             .and_then(|line| line.split_whitespace().next())
             .unwrap_or("");
 
-        let kind = if merge_dir.join("amend").is_file() {
+        let kind = if last_command == "squash" {
+            // A squash stop also has `rebase-merge/amend` (the first commit of
+            // the combination at HEAD), so it must be classified before Edit.
+            RebasePauseKind::Squash
+        } else if merge_dir.join("amend").is_file() {
             RebasePauseKind::Edit
         } else if last_command == "break" {
             RebasePauseKind::Break
@@ -595,6 +607,15 @@ impl GitEngine for GitCliEngine {
         } else {
             RebasePauseKind::Other
         };
+        let subject = message.as_deref().and_then(|message| {
+            message
+                .lines()
+                .map(str::trim)
+                .find(|line| {
+                    !line.is_empty() && (kind != RebasePauseKind::Squash || !line.starts_with('#'))
+                })
+                .map(str::to_owned)
+        });
 
         Ok(Some(RebasePause {
             kind,
@@ -623,8 +644,16 @@ impl GitEngine for GitCliEngine {
         commit.arg(format!("--reuse-message={stopped_sha}"));
         read_stdout(commit, "git commit --allow-empty").await?;
 
+        let editor = if self.rebase_remaining_needs_message_editor(root).await? {
+            "false"
+        } else {
+            "true"
+        };
         let mut continue_rebase = self.command(root.as_path());
-        continue_rebase.args(["-c", "core.editor=true", "rebase", "--continue"]);
+        continue_rebase
+            .arg("-c")
+            .arg(format!("core.editor={editor}"))
+            .args(["rebase", "--continue"]);
         read_stdout(continue_rebase, "git rebase --continue")
             .await
             .map(|_| ())
@@ -647,6 +676,32 @@ impl GitEngine for GitCliEngine {
                 "commit",
                 "--amend",
                 "--only",
+                "--file",
+                "-",
+            ],
+            message,
+        )
+        .await
+    }
+
+    async fn complete_squash_commit(
+        &self,
+        root: &RepositoryRoot,
+        message: &str,
+    ) -> Result<(), GitError> {
+        // Unlike reword's `--only`, this amend intentionally commits the
+        // staged squash result into HEAD while preserving HEAD's author.
+        // `--cleanup=strip` matches Git's editor cleanup for the prepared
+        // combined message, whose header and section labels start with `#`.
+        self.commit_with_message(
+            root,
+            "git commit --amend",
+            &[
+                "-c",
+                "core.editor=true",
+                "commit",
+                "--amend",
+                "--cleanup=strip",
                 "--file",
                 "-",
             ],
@@ -755,21 +810,113 @@ impl GitEngine for GitCliEngine {
         // Reapplying clean cherry-picks makes Drop/Keep/Stop consistent for
         // commits Git recognizes as already applied upstream; without it Git
         // pre-drops those commits and never consults --empty for them.
-        let empty_mode = match empty_mode {
-            RebaseEmptyMode::Drop => "--empty=drop",
-            RebaseEmptyMode::Keep => "--empty=keep",
-            RebaseEmptyMode::Stop => "--empty=stop",
-        };
         command.args([
             "-c",
             "core.editor=true",
             "rebase",
             "--no-autostash",
-            empty_mode,
+            rebase_empty_mode_arg(empty_mode),
             "--reapply-cherry-picks",
             name,
         ]);
         read_stdout(command, operation).await.map(|_| ())
+    }
+
+    async fn rebase_todo_commits(
+        &self,
+        root: &RepositoryRoot,
+        name: &str,
+        limit: u32,
+    ) -> Result<Vec<CommitSummary>, GitError> {
+        let operation = "git log";
+        let mut command = self.command(root.as_path());
+        command
+            .args([
+                "log",
+                "--no-color",
+                "--no-show-signature",
+                "--topo-order",
+                "--format=format:%H%x00%P%x00%an%x00%ae%x00%aI%x00%s%x00%b%x00",
+            ])
+            .arg(format!("--max-count={limit}"))
+            .arg(format!("{name}..HEAD"))
+            .arg("--");
+        let stdout = read_stdout(command, operation).await?;
+        let mut commits = parse_history(&stdout).map_err(|error| GitError::Parse {
+            operation,
+            message: error.to_string(),
+        })?;
+        // `--max-count` selects the newest commits before this reversal. The
+        // caller rejects an over-limit list, so the partial window is never
+        // presented as a complete plan.
+        commits.reverse();
+        Ok(commits)
+    }
+
+    async fn rebase_interactive(
+        &self,
+        root: &RepositoryRoot,
+        name: &str,
+        empty_mode: RebaseEmptyMode,
+        todo: &[RebaseTodoInstruction],
+    ) -> Result<(), GitError> {
+        let operation = "git rebase --interactive";
+        if todo.is_empty() {
+            return Err(GitError::Parse {
+                operation,
+                message: "an interactive rebase needs at least one todo instruction".into(),
+            });
+        }
+        let todo_text = todo
+            .iter()
+            .map(|instruction| {
+                format!(
+                    "{} {}\n",
+                    instruction.action.git_command(),
+                    instruction.commit_oid
+                )
+            })
+            .collect::<String>();
+        let plan = tempfile::Builder::new()
+            .prefix("ghd-rebase-todo-")
+            .suffix(".txt")
+            .tempfile()
+            .map_err(|source| GitError::Io {
+                operation: "create interactive rebase plan",
+                source,
+            })?;
+        std::fs::write(plan.path(), todo_text.as_bytes()).map_err(|source| GitError::Io {
+            operation: "write interactive rebase plan",
+            source,
+        })?;
+        let editor = if todo.iter().any(|instruction| {
+            matches!(
+                instruction.action,
+                RebaseTodoAction::Reword | RebaseTodoAction::Squash
+            )
+        }) {
+            "false"
+        } else {
+            "true"
+        };
+        let sequence_editor = format!("cp {}", shell_single_quote(&plan.path().to_string_lossy()));
+        let mut command = self.command(root.as_path());
+        command
+            .arg("-c")
+            .arg(format!("core.editor={editor}"))
+            .args([
+                "rebase",
+                "--no-autostash",
+                rebase_empty_mode_arg(empty_mode),
+                "--reapply-cherry-picks",
+                "--interactive",
+                name,
+            ]);
+        command.env("GIT_EDITOR", editor);
+        command.env("GIT_SEQUENCE_EDITOR", sequence_editor);
+        let result = read_stdout(command, operation).await;
+        drop(plan);
+        result.map(|_| ())
     }
 
     async fn cherry_pick_commits(
@@ -809,14 +956,25 @@ impl GitEngine for GitCliEngine {
         operation: RepositoryOperation,
     ) -> Result<(), GitError> {
         let mut command = self.command(root.as_path());
+        if operation == RepositoryOperation::Rebase {
+            let editor = if self.rebase_remaining_needs_message_editor(root).await? {
+                "false"
+            } else {
+                "true"
+            };
+            command
+                .arg("-c")
+                .arg(format!("core.editor={editor}"))
+                .args(["rebase", "--continue"]);
+            return read_stdout(command, "git rebase --continue")
+                .await
+                .map(|_| ());
+        }
         let (label, args): (&str, &[&str]) = match operation {
             // `git commit --no-edit` is equivalent to finishing the merge with
             // the prepared MERGE_MSG, but never waits for an interactive editor.
             RepositoryOperation::Merge => ("git merge --continue", &["commit", "--no-edit"]),
-            RepositoryOperation::Rebase => (
-                "git rebase --continue",
-                &["-c", "core.editor=true", "rebase", "--continue"],
-            ),
+            RepositoryOperation::Rebase => unreachable!("handled above"),
             RepositoryOperation::CherryPick => (
                 "git cherry-pick --continue",
                 &["-c", "core.editor=true", "cherry-pick", "--continue"],
@@ -853,6 +1011,19 @@ impl GitEngine for GitCliEngine {
         root: &RepositoryRoot,
         operation: RepositoryOperation,
     ) -> Result<(), GitError> {
+        if operation == RepositoryOperation::Rebase {
+            let editor = if self.rebase_remaining_needs_message_editor(root).await? {
+                "false"
+            } else {
+                "true"
+            };
+            let mut command = self.command(root.as_path());
+            command
+                .arg("-c")
+                .arg(format!("core.editor={editor}"))
+                .args(["rebase", "--skip"]);
+            return read_stdout(command, "git rebase --skip").await.map(|_| ());
+        }
         let (label, args): (&str, &[&str]) = match operation {
             RepositoryOperation::Merge => {
                 return Err(GitError::Parse {
@@ -860,10 +1031,7 @@ impl GitEngine for GitCliEngine {
                     message: "merge has no skip operation; use continue or abort".into(),
                 });
             }
-            RepositoryOperation::Rebase => (
-                "git rebase --skip",
-                &["-c", "core.editor=true", "rebase", "--skip"],
-            ),
+            RepositoryOperation::Rebase => unreachable!("handled above"),
             RepositoryOperation::CherryPick => (
                 "git cherry-pick --skip",
                 &["-c", "core.editor=true", "cherry-pick", "--skip"],
@@ -996,6 +1164,18 @@ fn is_git_override(name: &OsStr) -> bool {
     name.to_str()
         .and_then(|name| name.get(..4))
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+}
+
+fn rebase_empty_mode_arg(mode: RebaseEmptyMode) -> &'static str {
+    match mode {
+        RebaseEmptyMode::Drop => "--empty=drop",
+        RebaseEmptyMode::Keep => "--empty=keep",
+        RebaseEmptyMode::Stop => "--empty=stop",
+    }
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn trim_line_endings(bytes: &[u8]) -> &[u8] {

@@ -86,6 +86,10 @@ pub enum RebasePauseKind {
     Edit,
     /// An interactive `reword` step whose message editor did not finish.
     Reword,
+    /// An interactive `squash` step whose combined-message editor did not
+    /// finish. The staged changes are ready to be folded into HEAD; the next
+    /// commit must use the user's edited combined message.
+    Squash,
     /// An interactive `break` instruction has been reached.
     Break,
     /// No conflicts or staged changes remain, but Git has not committed the
@@ -105,6 +109,6 @@ pub struct RebasePause {
     pub commit_oid: Option<String>,
     pub subject: Option<String>,
     /// Full prepared commit message from Git's rebase state, when available.
-    /// Reword pauses use this as the editable initial message.
+    /// Reword and Squash pauses use this as the editable initial message.
     pub message: Option<String>,
 }

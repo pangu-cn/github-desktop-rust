@@ -68,7 +68,7 @@ HTML/CSS/JS 页面仍是原型层，继续维护 Tauri 命令、Node 工具链�
   `Desktop Rust`、`Responding=true`
 - 应用 stderr 为空
 
-后续进展（2026-12-31）：已增加 35 个 GPUI `VisualTestContext` 交互测试与真实
+后续进展（2026-12-31）：已增加 38 个 GPUI `VisualTestContext` 交互测试与真实
 临时 Git 仓库，覆盖路径输入/Enter、退格与剪贴板粘贴、分支/历史、staged/unstaged
 diff 切换、Stage/Unstage、多行提交、amend、过期提交刷新且不自动重放、禁用按钮
 守卫、空消息本地校验、Discard 的确认/取消、staged 内容保留和未跟踪文件删除，
@@ -118,13 +118,26 @@ Refresh 或写后重载时清空选择。真实仓库测试覆盖混合越界/�
 保留、取消暂存对称路径、旧指纹/越界/Context/二进制/added 拒绝、CRLF 字节保留、
 完整替换 hunk 双向行选择及 no-newline 边界拒绝；GPUI 测试覆盖行与 hunk 互斥、
 清除、Refresh 和 diff side 切换清理、跨 hunk 批量 stage/unstage 与 worktree 不变。
-`cargo test --workspace` 共 137 个测试通过（35 个 GPUI、infra 单元 23 个、真实仓库集成 61 个），fmt/clippy 通过。测试使用 GPUI 模拟
+新增应用内交互式 rebase todo 编辑器：从 Branches 面板的 **Edit todo...** 打开，
+读取 `target..HEAD` 最旧→最新最多 50 条线性提交；每行可循环
+Pick/Reword/Edit/Squash/Fixup/Drop 并用 Up/Down 重排，Cancel 不发 Git，Start 重新校验
+OID 集合、线性历史和 Fixup/Squash 前置条件后，经 `GIT_SEQUENCE_EDITOR` 注入临时
+`action oid` 计划执行 `git rebase --interactive --reapply-cherry-picks --empty=...`。
+Reword 与 Squash 暂停复用同一消息编辑草稿：Reword 用 `--amend --only` 只改消息，
+Squash 用 `git commit --amend --cleanup=strip --file -` 把 staged 的结果和编辑后的
+组合消息并入上一提交并保留第一提交作者，连续 squash 由 Git 分组为一次暂停；
+Continue/Skip/Keep 依据剩余 todo 继续暂停在 Reword 或 Squash；
+merge/非线性/>50/OID 缺失或重复/首条 Fixup 或 Squash 被拒。真实仓库测试覆盖计划与
+非法计划、重排+Drop、Fixup、Reword→Edit→Reword、Squash 分隔组/连续组与冲突解决后
+的消息暂停、empty Keep/Stop；GPUI 测试覆盖编辑器打开/取消、动作循环含 Squash、
+本地校验、重排、启动、Reword/Edit 暂停链与 Squash 消息编辑完成。
+`cargo test --workspace` 共 148 个测试通过（38 个 GPUI、infra 单元 23 个、真实仓库集成 69 个），fmt/clippy 通过。测试使用 GPUI 模拟
 平台，不启动系统窗口；真实桌面进程的交互自动化与真实中文 IME 组合输入仍未验证。
 
 尚未完成：
 
 - 真实桌面进程（非模拟平台）的交互自动化与真实 IME 输入验证
 - 可选文本选区、复制/剪切、撤销/重做等完整编辑器能力
-- 交互式 rebase todo 编辑器
+- todo 编辑器的 break/exec/label/reset 等更多指令与自定义 fixup 消息
 - 逐行选择的范围/反向选择与 no-newline 边界预提示
 - 任何发布打包与系统集成

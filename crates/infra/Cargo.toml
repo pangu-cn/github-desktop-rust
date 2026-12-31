@@ -8,9 +8,9 @@ license.workspace = true
 async-trait.workspace = true
 ghd-application = { path = "../application" }
 ghd-domain = { path = "../domain" }
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 ghd-contracts = { path = "../contracts" }
-tempfile.workspace = true
