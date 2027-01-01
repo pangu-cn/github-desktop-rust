@@ -6,4 +6,6 @@ mod git_cli;
 mod history_parser;
 mod status_parser;
 
+pub mod registry;
+
 pub use git_cli::GitCliEngine;

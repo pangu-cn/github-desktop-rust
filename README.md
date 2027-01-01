@@ -9,8 +9,8 @@
 
 [UFLY AI](https://uflyai.com/register?aff=S5354RMSS46W)
 
-- 0.05x deppseek v4.1-flash-1214. value for money.
-- 0.15x deppseek v4.1-flash-1214. The official transit station is upstream.
+- 0.05x deepseek v4.1-flash-1214. value for money.
+- 0.15x deepseek v4.1-flash-1214. The official transit station is upstream.
 - 0.1x GLM The official transit station is upstream.
 - 0.09x GPT Benefits Group.
 - 0.13x GPT value for money.
@@ -34,6 +34,13 @@ local branches, starting rebase/cherry-pick/revert operations, and resuming
 paused merge, rebase, cherry-pick, and revert operations with conflict
 continue/skip/quit/abort via a Rust application service, a Git CLI adapter, and
 a native GPUI desktop view, including an in-app interactive rebase todo editor.
+The text fields support selection, copy/cut/paste, undo/redo, per-line Home/End
+and mouse caret placement; Tab/Shift+Tab and Enter/Space operate the focusable
+buttons and selectable file, branch, and history rows. When an action unmounts
+the focused control, focus recovers to a persistent top-bar action.
+The app also keeps a local SQLite repository registry, lists recently opened
+repositories on the welcome page with missing-folder handling and removal, and
+reopens the last repository when it starts without a command-line path.
 
 There is **no WebView, Tauri, Electron, browser runtime, Node.js/npm toolchain,
 or TypeScript UI** in the desktop delivery path. The desktop binary, the view,

@@ -19,6 +19,8 @@ known gaps.
 - [x] Take ours / Take theirs conflict actions with confirmation; they only replace the worktree and leave the index unmerged until Mark resolved
 - [x] In-app text editing of conflicted worktree files with confirmed Save changes, draft discard, stale-content protection, and unsaved-draft guards
 - [x] Native GPUI desktop view with status, branches, history, diff, conflict details, commit, discard, branch, and operation controls
-- [x] GPUI text editor with cursor movement, deletion, Unicode grapheme handling, clipboard paste, and the platform input/IME bridge
+- [x] GPUI text editor with grapheme-aware selection and cursor movement, Shift+arrow/click selection, double-click word and triple-click line selection, mouse caret placement and drag selection, copy/cut/paste, undo/redo, per-line Home/End, Ctrl/Cmd+Home/End document navigation, automatic caret-line scrolling in multi-line editors, IME marked-range underlining during composition, and the platform input/IME bridge
+- [x] App-wide Tab/Shift+Tab focus traversal and Enter/Space activation for buttons, file/branch/history rows, confirmations, toggles, radios, mode tabs and hunk controls, with accessible roles, labels, selected/toggled state, GPUI coverage, and window-level focus recovery to a persistent top-bar action when an active focused control unmounts (real screen-reader playback not yet verified)
+- [x] SQLite-backed repository registry and last-repository preference wired into desktop startup, open flows and a welcome-page recent-repositories list: app-data database with migrations, repository register/touch and preference writes on successful opens, automatic restore of a saved repository, aliases/paths with open and remove actions, missing-folder handling, focus recovery, preference cleanup on removal, and a visible degraded notice when registry access fails (alias editing and backup/restore UI not yet exposed)
 - [x] GPUI interaction tests driven by `VisualTestContext` and real temporary Git repositories
-- [ ] SQLite-backed repository registry, sync, and account services
+- [ ] Sync and account services

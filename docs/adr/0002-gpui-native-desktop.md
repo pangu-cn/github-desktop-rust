@@ -145,8 +145,8 @@ Tab/Shift+Tab 经 `FocusNext`/`FocusPrevious` 动作与 `window.focus_next/prev`
 输入 `TextInput`/`MultilineTextInput` role+label；diff `Group` + `aria_label` + 动态
 说明（键盘用法与已选变更行数）；行复选框 `CheckBox` + Added/Removed line label +
 `aria_toggled`；活动行 `aria_active_descendant`。GPUI 测试覆盖正向/反向 Tab 与输入落点、
-焦点回归 diff、a11y 树 role/label/toggled/active descendant/gpui_focus。其他按钮/文件/
-分支/历史行尚无完整键盘激活/role，真实读屏器未验证。
+焦点回归 diff、a11y 树 role/label/toggled/active descendant/gpui_focus。当时其他按钮/文件/
+分支/历史行尚无完整键盘激活/role；该缺口已在 2027-01-01 后续进展中补齐，真实读屏器仍未验证。
 新增应用内交互式 rebase todo 编辑器：从 Branches 面板的 **Edit todo...** 打开，
 读取 `target..HEAD` 最旧→最新最多 50 条线性提交；每行可循环
 Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec 并用 Up/Down 重排，Cancel 不发 Git，Start 重新校验
@@ -169,13 +169,14 @@ Reword→Edit→Reword、Squash 分隔组/连续组与冲突解决后的消息�
 empty Keep/Stop；GPUI 测试覆盖编辑器打开/取消、动作循环含 Squash、Fixup -c、
 Break 与 Exec、本地校验、重排（含 keyed Exec 输入随行移动）、启动、Reword/Edit
 暂停链、Squash 与 Fixup -c 消息编辑完成、todo Break 继续与 Exec 成功/失败。
-`cargo test --workspace` 共 164 个测试通过（47 个 GPUI、contracts 单元 4 个、infra 单元 23 个、真实仓库集成 75 个），fmt/clippy 通过。测试使用 GPUI 模拟
-平台，不启动系统窗口；真实桌面进程的交互自动化与真实中文 IME 组合输入仍未验证。
+后续进展（2027-01-01）：文本编辑器已补齐选区（Shift+方向键/点击、鼠标拖动）、鼠标定位、双击按 Unicode 词边界选词、三击选整行（含行终止符）、按行 Home/End、Ctrl/Cmd+Home/End 文档首尾、Up/Down 首选列、Ctrl/Cmd+A、复制/剪切/选区感知粘贴、撤销/重做（每编辑器 256 步，外部更新清空历史）与平台 `EntityInputHandler`/IME 桥；共用 Editor 同样服务冲突编辑、提交信息、路径/分支、Exec 与 rebase 消息。多行编辑器通过 ScrollHandle 将光标行最小滚动到视口内（含输入新行后的跟随，覆盖冲突编辑器、提交信息和 rebase 消息）；IME marked range 按行、按字节范围拆成多个 TextRun，仅组合区段带下划线（由真实 GPUI prepaint 测试覆盖，真实中文 IME 尚未人工验证）。
+工作区 48 个非 diff 可点击控件已接入稳定 FocusHandle、role/label/state、Tab/Shift+Tab 与 Enter/Space；文件/分支/历史行是 ListItem 且暴露 selected，toggle/radio/tab 有相应状态。GPUI 0.3 无 `aria_disabled` setter，禁用控件仍可聚焦但不会执行动作，通过 `aria_description` 说明；diff 行复选框仍不作为 Tab stop，由 diff 键盘选择操作。GPUI 测试新增 6 个全应用键盘/可访问性用例。新增 `ghd_infra::registry` SQLite 层（版本 1/事务迁移、仓库登记/别名/最近排序、偏好读写、备份、Windows 路径去重）并已接入 DesktopApp：启动打开应用数据目录的 `registry.sqlite3`，无显式路径时恢复并自动打开最近仓库，成功打开登记/touch 并写 `ui.last_repository`，失败仍可打开但显示 `registry_unavailable`。欢迎页新增最近仓库列表：按最近活跃顺序显示别名或文件夹名与路径，缺失目录标记并拒绝打开，Open/Remove 支持 Tab/Enter/Space；移除当前偏好记录时清除偏好，并为打开/移除做焦点交接；另注册窗口级 on_focus_lost，聚焦控件因卸载消失时回到常驻顶栏动作（有仓库 Refresh repository，否则 Open repository），Discard 取消/确认由 GPUI 测试覆盖。别名编辑和备份/恢复 UI 尚未暴露，`expected_revision` 未改。
+真实窗口 UIA 验证：2027-01-01 启动当前构建后，UIA 可见 Repository path、Open/Refresh 按钮、分支/文件/历史 ListItem 与 role/selected 状态；Invoke Open 真实打开当前仓库，window 定向 Tab 把焦点从 Open 移到 Refresh，SelectionItem.Select 切换分支/文件和 diff。另验证全新应用数据目录经 UIA Open 写入 schema v1 的 registry/偏好后，关闭重开无需点击 Open 即自动恢复 Branches/Changed files，随后清理测试数据目录。截图仍返回 `WINDOW_CHANGED`；真实中文 IME、实体屏幕阅读器、鼠标拖选/剪贴板人工验证仍未完成。CI 最近三次运行全部在 Checkout 失败：SHA-256 仓库与 `actions/checkout@v4` 不兼容，workflow 已升级到 v7.0.1，待下次 push 后验证。
+`cargo test --workspace` 共 222 个测试通过（desktop 87 个，其中 64 GPUI；application 8、contracts 4、domain 2、infra 单元 30、真实仓库集成 75、SQLite 集成 15、doc test 1），fmt/clippy 通过，`cargo build -p ghd-desktop` 通过。
 
 尚未完成：
 
-- 真实桌面进程（非模拟平台）的交互自动化与真实 IME 输入验证
-- 可选文本选区、复制/剪切、撤销/重做等完整编辑器能力
-- todo 编辑器的 label/reset 等更多指令
-- 全应用按钮、文件/分支/历史行的键盘激活与真实屏幕阅读器验证
-- 任何发布打包与系统集成
+- 真实中文 IME、实体屏幕阅读器播报与完整鼠标/键盘人工验证（截图仍受限）
+- SQLite registry 的别名编辑、备份/恢复等管理界面
+- todo 编辑器的 label/reset 等更多指令，以及 hooks 拒绝、并发请求
+- 原生菜单、文件对话框、单实例、安装/签名/更新等发布壳能力

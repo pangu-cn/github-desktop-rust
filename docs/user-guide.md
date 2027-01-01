@@ -19,6 +19,25 @@ confirmation and discards only that file's unstaged changes: tracked files are
 restored from the staged index (staged content is kept), while an untracked
 file is permanently deleted.
 
+The app stores a local repository registry and the last-repository preference.
+On Windows the registry is `%LOCALAPPDATA%\Desktop Rust\registry.sqlite3`; on
+macOS it is `~/Library/Application Support/Desktop Rust/registry.sqlite3`
+(other systems use `$XDG_DATA_HOME/Desktop Rust/registry.sqlite3` or
+`~/.local/share/Desktop Rust/registry.sqlite3`). A successful open registers
+and touches that repository and saves its registry id in the
+`ui.last_repository` preference. When you start the app without a
+command-line path, it automatically opens the saved repository if the path
+still exists; a command-line path takes precedence. If the registry database
+is unavailable, the repository still opens, but a visible error explains that
+saved repositories are unavailable. When no repository is open, the welcome
+page's **Recent repositories** section lists saved repositories in
+most-recently-used order. Each row shows its alias (when set) or folder name
+and full path. **Open** reopens a saved repository. A row whose folder is
+missing or inaccessible is marked **Folder not found**, cannot be opened, and
+stays listed until you select **Remove**. Removing the last-opened record also
+clears the matching `ui.last_repository` preference. Alias editing and a
+backup/restore screen are not exposed yet.
+
 ## Staging and diff selection
 
 For a modified text file, each hunk header in the **Unstaged** diff offers
@@ -69,24 +88,35 @@ Include the paired change on that boundary or the whole hunk instead.
 
 ## Keyboard focus and accessibility
 
-**Tab** and **Shift+Tab** move focus to the next/previous currently rendered
-focusable control in render order (for the ordinary view: repository path,
-branch name, diff, commit message; visible conflict editors and rebase message
-or Exec command inputs join the order while they are shown). Text inputs keep
-their caret and current value when focus returns. The focused diff shows an
-accent border, and its keyboard bindings work as soon as it receives focus by
-Tab or click.
+**Tab** and **Shift+Tab** move focus through every currently rendered
+actionable control in visual order and wrap at the ends. This includes the
+repository path, Open/Refresh, branch controls and rows, visible rebase-todo
+controls, file rows and their Stage/Unstage/Discard/Mark resolved actions,
+history rows and Cherry-pick/Revert, diff side selectors, hunk controls, the
+diff area, commit message, Amend, Commit, and visible confirmations. Text
+inputs keep their caret and value when focus returns.
 
-The diff scroll area and changed-line checkboxes expose basic accessibility
-metadata: the diff is a labeled group whose description carries keyboard
-instructions and the selected-line count; each checkbox is labeled
-`Added line: …` or `Removed line: …` with its toggled state; the active line is
-reported as the group's active descendant while the diff has focus. Text
-inputs expose `TextInput`/`MultilineTextInput` roles and labels (repository
-path, new branch name, commit message, conflict editor, shell command, and
-rebase message). Other clickable buttons, file/branch/history rows, and
-per-control focusable tab stops are not yet fully keyboard-accessible or
-annotated, and real screen-reader behavior has not yet been verified.
+If a focused control disappears because its action completes or its confirmation is
+cancelled, focus moves to a persistent top-bar action: **Refresh repository**
+while a repository is open, otherwise **Open repository**. Recent-repository
+removal uses the more specific handoff to the next row, or to **Open repository**
+when the list becomes empty.
+
+When a button, selectable row, toggle, radio, or mode tab is focused, **Enter**
+or **Space** activates it through the same path as a mouse click. Disabled
+controls can receive focus but do not act. Selectable rows report whether
+they are selected; checkboxes, radios, and tabs expose toggled or selected
+state. The diff is a labeled group whose description carries keyboard
+instructions and the selected-line count; changed-line checkboxes report
+`Added line: …`/`Removed line: …` and toggled state, and the active line is the
+group's active descendant while the diff has focus. Text inputs expose
+`TextInput`/`MultilineTextInput` roles and labels (repository path, new branch
+name, commit message, conflict editor, shell command, and rebase message).
+Hunk Select/Stage buttons and the hunk checkbox are Tab stops; changed-line
+checkboxes are reached with the diff's Up/Down, Shift+Up/Down, or Ctrl/Cmd+A
+keys instead of adding dozens of Tab stops. GPUI 0.3 does not expose a true
+disabled accessibility state, so disabled controls are described as disabled
+and ignore activation. Real screen-reader playback has not yet been verified.
 
 ## Branches
 
@@ -288,16 +318,32 @@ and non-UTF-8 worktree copies do not open the text editor.
 
 ## Text editing and accessibility
 
-The path, branch-name, commit-message, and conflict fields support cursor
-movement, Backspace/Delete, Home/End, Unicode input, clipboard paste, and the
-GPUI platform input/IME bridge. Text selection and drag-and-drop are not
-implemented yet.
+The repository path, branch name, commit message, conflict editor, shell
+command, and rebase message all use the shared GPUI editor. Multi-line editors
+support Shift+Left/Right/Up/Down/Home/End and Shift-click selection, Up/Down
+movement that remembers the preferred column, per-line Home/End, Ctrl/Cmd+A,
+mouse click and drag selection within the editor, copy/cut, selection-aware
+paste, undo/redo (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z; Ctrl+Y also redoes on Windows),
+and the platform input/IME bridge. In multi-line editors, moving the caret or
+inserting text scrolls the field by the minimum amount needed to keep the
+caret's line visible. Path and branch-name fields are single-line and flatten
+line breaks. Undo history is per editor, capped at 256 edits, and resets when
+the app replaces the value outside the editor.
 
-Tab/Shift+Tab moves between the focusable inputs and the diff area; the diff
-uses a visible accent border when focused. Accessibility metadata currently
-covers the diff group, its changed-line checkboxes, and basic labels/roles for
-text inputs, but not every button or file/branch/history row. Full keyboard
-activation of those controls and real screen-reader verification remain open.
+During an active IME composition, the marked composing text is underlined;
+the underline covers only the marked range.
+
+Double-click selects the Unicode word segment at the pointer; a language
+dictionary is not used for segmentation. Triple-click selects the whole line
+including its line terminator. Ctrl/Cmd+Home and Ctrl/Cmd+End move the caret to
+the start or end of the document; hold Shift to extend the selection to that
+boundary.
+
+A mouse drag stops when the pointer leaves the editor. File drag-and-drop is
+not implemented. See
+[Keyboard focus and accessibility](#keyboard-focus-and-accessibility) for the
+app-wide Tab and Enter/Space behavior; real IME composition and screen-reader
+playback remain unverified.
 
 ## Current limitations
 

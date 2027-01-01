@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ghd_application::{AppError, RepositoryService};
@@ -11,6 +12,7 @@ use ghd_contracts::{
 };
 use ghd_domain::{DiffLineSelection, RebaseEmptyMode, RebaseTodoAction, RebaseTodoInstruction};
 use ghd_infra::GitCliEngine;
+use ghd_infra::registry::{Registry, RegistryError, RepositoryId, RepositoryRecord};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, KeyBinding,
     Render, ScrollHandle, StyleRefinement, Subscription, Window, WindowBounds, WindowOptions,
@@ -20,7 +22,7 @@ use gpui_platform::application;
 
 mod text_editor;
 
-use text_editor::{Editor, standard_actions};
+use text_editor::{Editor, bind_text_editor_keys, standard_actions};
 
 actions!(
     ghd_text_input,
@@ -58,6 +60,33 @@ const ACCENT_DARK: u32 = 0x1f6feb;
 const GREEN: u32 = 0x3fb950;
 const RED: u32 = 0xf85149;
 const AMBER: u32 = 0xd29922;
+const REGISTRY_LAST_REPOSITORY_KEY: &str = "ui.last_repository";
+const REGISTRY_APP_DIR_NAME: &str = "Desktop Rust";
+const REGISTRY_FILE_NAME: &str = "registry.sqlite3";
+const REGISTRY_UNAVAILABLE_RECOVERY: &str = "Continue using repositories directly; check permissions for the app data directory and restart to restore saved repositories.";
+
+fn recent_repository_open_focus_key(id: RepositoryId) -> String {
+    format!("recent-open:{id}")
+}
+
+fn recent_repository_remove_focus_key(id: RepositoryId) -> String {
+    format!("recent-remove:{id}")
+}
+
+fn recent_repository_title(record: &RepositoryRecord) -> String {
+    record
+        .alias
+        .clone()
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or_else(|| {
+            record
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| record.path.display().to_string())
+        })
+}
 
 #[derive(Debug, Clone)]
 struct UiError {
@@ -107,6 +136,8 @@ struct WriteOutcome {
 struct DesktopApp {
     service: Arc<RepositoryService>,
     runtime: tokio::runtime::Runtime,
+    registry: Option<Registry>,
+    recent_repositories: Vec<RepositoryRecord>,
 
     path_value: Entity<String>,
     message_value: Entity<String>,
@@ -114,6 +145,7 @@ struct DesktopApp {
     conflict_editor_value: Entity<String>,
     reword_message_value: Entity<String>,
     _conflict_editor_subscription: Subscription,
+    _focus_lost_subscription: Subscription,
     amend: bool,
     reword_message_target: Option<String>,
 
@@ -144,7 +176,15 @@ struct DesktopApp {
     line_selection_anchor: Option<DiffLineSelection>,
     line_selection_focus: Option<DiffLineSelection>,
     diff_keyboard_focus: FocusHandle,
+    /// Stable focus handles for every actionable non-text control, keyed by a
+    /// logical id. Keeping them on the app means focus survives re-renders
+    /// (rows are rebuilt every frame), while only controls that are actually
+    /// painted join the window's tab order for that frame.
+    control_focus: RefCell<HashMap<String, FocusHandle>>,
     diff_scroll_handle: ScrollHandle,
+    conflict_editor_scroll: ScrollHandle,
+    message_editor_scroll: ScrollHandle,
+    reword_message_editor_scroll: ScrollHandle,
     conflict: Option<ConflictDetailsView>,
     conflict_show_combined_diff: bool,
     diff_staged: Option<bool>,
@@ -262,8 +302,40 @@ impl ConflictEditorBaseline {
     }
 }
 
+/// Wires an actionable element into the tab order and gives it an accessible
+/// role and name. GPUI translates Enter/Space on a focused element that has a
+/// click listener into that same listener, so mouse and keyboard activation
+/// share one code path (including the disabled-state guards in the handler).
+trait ActionableElement {
+    fn action_focus(
+        self,
+        focus: &FocusHandle,
+        role: gpui::Role,
+        label: impl Into<gpui::SharedString>,
+    ) -> Self;
+}
+
+impl ActionableElement for gpui::Stateful<gpui::Div> {
+    fn action_focus(
+        self,
+        focus: &FocusHandle,
+        role: gpui::Role,
+        label: impl Into<gpui::SharedString>,
+    ) -> Self {
+        self.track_focus(focus)
+            .role(role)
+            .aria_label(label)
+            .focus(|style| style.border_color(rgb(ACCENT)).bg(rgb(0x213a5c)))
+    }
+}
+
 impl DesktopApp {
-    fn new(cx: &mut Context<Self>, initial_path: String) -> Self {
+    fn new_with_registry(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_path: String,
+        registry: Option<Registry>,
+    ) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("ghd-git-worker")
@@ -275,6 +347,7 @@ impl DesktopApp {
         let conflict_editor_value = cx.new(|_| String::new());
         let reword_message_value = cx.new(|_| String::new());
         let diff_keyboard_focus = cx.focus_handle().tab_stop(true);
+        let control_focus = RefCell::new(HashMap::new());
         let conflict_editor_subscription = cx.observe(&conflict_editor_value, |this, value, cx| {
             if this
                 .pending_conflict_save
@@ -287,15 +360,31 @@ impl DesktopApp {
             }
             cx.notify();
         });
-        Self {
+        let focus_lost_subscription = cx.on_focus_lost(window, |this, window, cx| {
+            // A focused inline action can unmount after it runs (confirmations,
+            // running operations, follow-up panels). Restore focus to a
+            // persistent top-bar action instead of leaving it attached to a
+            // removed element, so the next Tab/Enter continues from usable UI.
+            let focus_key = if this.repository.is_some() {
+                "action:refresh-repository"
+            } else {
+                "action:open-repository"
+            };
+            let focus_handle = this.action_focus(focus_key, cx);
+            window.focus(&focus_handle, cx);
+        });
+        let mut app = Self {
             service: Arc::new(RepositoryService::new(Arc::new(GitCliEngine::default()))),
             runtime,
+            registry,
+            recent_repositories: Vec::new(),
             path_value,
             message_value,
             branch_name_value,
             conflict_editor_value,
             reword_message_value,
             _conflict_editor_subscription: conflict_editor_subscription,
+            _focus_lost_subscription: focus_lost_subscription,
             amend: false,
             reword_message_target: None,
             repository: None,
@@ -325,7 +414,11 @@ impl DesktopApp {
             line_selection_anchor: None,
             line_selection_focus: None,
             diff_keyboard_focus,
+            control_focus,
             diff_scroll_handle: ScrollHandle::default(),
+            conflict_editor_scroll: ScrollHandle::default(),
+            message_editor_scroll: ScrollHandle::default(),
+            reword_message_editor_scroll: ScrollHandle::default(),
             conflict: None,
             conflict_show_combined_diff: false,
             diff_staged: None,
@@ -340,7 +433,230 @@ impl DesktopApp {
             history_generation: 0,
             diff_generation: 0,
             rebase_todo_generation: 0,
+        };
+        if let Err(error) = app.refresh_recent_repositories() {
+            app.error = Some(UiError::local(
+                "registry_unavailable",
+                format!("Could not read saved repositories: {error}"),
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            app.status_message = "Saved repositories could not be loaded.".into();
         }
+        app
+    }
+
+    fn refresh_recent_repositories(&mut self) -> Result<(), RegistryError> {
+        let Some(registry) = self.registry.as_ref() else {
+            self.recent_repositories.clear();
+            return Ok(());
+        };
+        self.recent_repositories = registry.list_repositories()?;
+        Ok(())
+    }
+
+    /// Records a successfully opened repository and makes it the startup
+    /// preference. Failure is non-fatal: the repository stays usable and a
+    /// visible error explains that saved repositories are unavailable.
+    fn remember_opened_repository(&mut self, root_path: &str) {
+        let result = match self.registry.as_mut() {
+            Some(registry) => (|| -> Result<(), RegistryError> {
+                let record = registry.add_or_get_repository(Path::new(root_path))?;
+                registry.touch_repository(record.id)?;
+                registry.set_preference(REGISTRY_LAST_REPOSITORY_KEY, &record.id.to_string())?;
+                Ok(())
+            })(),
+            None => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    "Repository opened, but saved repositories are unavailable in this session.",
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message =
+                    "Repository opened; saved repositories are unavailable.".into();
+                return;
+            }
+        };
+        if let Err(error) = result {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                format!("Repository opened, but its registry entry could not be saved: {error}"),
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message =
+                "Repository opened; the repository registry could not be updated.".into();
+        } else if let Err(error) = self.refresh_recent_repositories() {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                format!(
+                    "Repository opened, but the recent repository list could not be read: {error}"
+                ),
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message =
+                "Repository opened; the recent repository list could not be updated.".into();
+        }
+    }
+
+    fn open_recent_repository(
+        &mut self,
+        id: RepositoryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(record) = self
+            .recent_repositories
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+        else {
+            self.error = Some(UiError::local(
+                "recent_repository_missing",
+                "The selected recent repository is no longer in the saved list.",
+                "Choose another recent repository or open a path directly.",
+            ));
+            self.status_message = "The recent repository is no longer saved.".into();
+            cx.notify();
+            return;
+        };
+        if !record.path.is_dir() {
+            self.error = Some(UiError::local(
+                "recent_repository_unavailable",
+                format!(
+                    "The saved repository folder is missing or inaccessible: {}",
+                    record.path.display()
+                ),
+                "Restore the folder at that path, remove the entry from Recent repositories, or open another repository.",
+            ));
+            self.status_message = "The saved repository folder is unavailable.".into();
+            cx.notify();
+            return;
+        }
+
+        // The clicked recent entry unmounts when the repository view replaces
+        // the welcome page. Hand focus to the persistent Open button in the
+        // top bar first, so keyboard focus is never left on a removed element.
+        let focus_handle = self.action_focus("action:open-repository", cx);
+        window.focus(&focus_handle, cx);
+        let path = record.path.to_string_lossy().into_owned();
+        self.path_value.update(cx, |value, cx| {
+            *value = path;
+            cx.notify();
+        });
+        self.open_repository(cx);
+    }
+
+    fn forget_recent_repository(
+        &mut self,
+        id: RepositoryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(removed_index) = self
+            .recent_repositories
+            .iter()
+            .position(|record| record.id == id)
+        else {
+            self.error = Some(UiError::local(
+                "recent_repository_missing",
+                "The selected recent repository is no longer in the saved list.",
+                "Choose another recent repository or open a path directly.",
+            ));
+            self.status_message = "The recent repository is no longer saved.".into();
+            cx.notify();
+            return;
+        };
+
+        let id_text = id.to_string();
+        let result = match self.registry.as_mut() {
+            Some(registry) => (|| -> Result<bool, RegistryError> {
+                let removed = registry.remove_repository(id)?;
+                if removed
+                    && registry
+                        .get_preference(REGISTRY_LAST_REPOSITORY_KEY)?
+                        .as_deref()
+                        == Some(id_text.as_str())
+                {
+                    registry.remove_preference(REGISTRY_LAST_REPOSITORY_KEY)?;
+                }
+                Ok(removed)
+            })(),
+            None => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    "Saved repositories are not available in this session.",
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message = "Saved repositories are unavailable.".into();
+                cx.notify();
+                return;
+            }
+        };
+        let removed = match result {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    format!("Could not remove the saved repository: {error}"),
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message = "The recent repository could not be removed.".into();
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(error) = self.refresh_recent_repositories() {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                format!(
+                    "The repository was removed, but the recent list could not be refreshed: {error}"
+                ),
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message = "The recent repository list could not be refreshed.".into();
+            cx.notify();
+            return;
+        }
+
+        if removed {
+            self.error = None;
+            self.status_message = "Removed the repository from Recent repositories.".into();
+        } else {
+            self.error = Some(UiError::local(
+                "recent_repository_missing",
+                "That repository was already removed from the saved list.",
+                "Choose another recent repository or open a path directly.",
+            ));
+            self.status_message = "The recent repository was already removed.".into();
+        }
+        // The focused Remove button is unmounted by this update. Move focus
+        // to the row now at the same position, or to the persistent top-bar
+        // Open button when the list is empty.
+        let focus_key = self
+            .recent_repositories
+            .get(removed_index)
+            .or_else(|| self.recent_repositories.last())
+            .map(|record| recent_repository_open_focus_key(record.id))
+            .unwrap_or_else(|| "action:open-repository".into());
+        let focus_handle = self.action_focus(&focus_key, cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    /// Returns the stable focus handle for an actionable control. Handles are
+    /// created lazily on first render and kept for the lifetime of the app so
+    /// that keyboard focus survives the next frame's rebuild of the view.
+    fn action_focus(&self, key: &str, cx: &App) -> FocusHandle {
+        self.control_focus
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
     }
 
     fn conflict_editor_editable(details: &ConflictDetailsView) -> bool {
@@ -496,10 +812,12 @@ impl DesktopApp {
                         this.diff_staged = None;
                         this.branches.clear();
                         this.history.clear();
+                        let root_path = view.root_path.clone();
                         this.install_view(view, cx);
                         this.error = None;
                         this.status_message =
                             "Repository opened. Reading branches, history, and changes...".into();
+                        this.remember_opened_repository(&root_path);
                         this.reload_workspace(cx);
                     }
                     Err(error) => {
@@ -3694,6 +4012,7 @@ fn diff_mode_button(
     side: bool,
     active: bool,
     enabled: bool,
+    focus: &FocusHandle,
     cx: &mut Context<DesktopApp>,
 ) -> AnyElement {
     div()
@@ -3709,6 +4028,12 @@ fn diff_mode_button(
         .text_color(rgb(if active { 0xffffff } else { MUTED }))
         .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
         .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(side, cx)))
+        .action_focus(focus, gpui::Role::Tab, format!("{label} diff"))
+        .aria_selected(active)
+        .when(!enabled, |element| {
+            element
+                .aria_description("Disabled: wait for the current repository operation to finish.")
+        })
         .child(label)
         .into_any_element()
 }
@@ -3718,6 +4043,7 @@ fn conflict_mode_button(
     combined: bool,
     active: bool,
     enabled: bool,
+    focus: &FocusHandle,
     cx: &mut Context<DesktopApp>,
 ) -> AnyElement {
     div()
@@ -3738,6 +4064,12 @@ fn conflict_mode_button(
         .text_color(rgb(if active { 0xffffff } else { MUTED }))
         .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
         .on_click(cx.listener(move |this, _, _, cx| this.set_conflict_view_mode(combined, cx)))
+        .action_focus(focus, gpui::Role::Tab, format!("{label} view"))
+        .aria_selected(active)
+        .when(!enabled, |element| {
+            element
+                .aria_description("Disabled: wait for the current repository operation to finish.")
+        })
         .child(label)
         .into_any_element()
 }
@@ -3747,6 +4079,7 @@ fn take_conflict_side_button(
     stage: ConflictStageViewKind,
     path: String,
     enabled: bool,
+    focus: &FocusHandle,
     cx: &mut Context<DesktopApp>,
 ) -> AnyElement {
     let slug = stage.label();
@@ -3766,6 +4099,12 @@ fn take_conflict_side_button(
         .on_click(cx.listener(move |this, _, _, cx| {
             this.request_take_conflict_side_confirmation(path.clone(), stage, cx)
         }))
+        .action_focus(focus, gpui::Role::Button, label)
+        .when(!enabled, |element| {
+            element.aria_description(
+                "Disabled: save or discard the conflict editor draft first, or wait for the current repository operation to finish.",
+            )
+        })
         .child(label)
         .into_any_element()
 }
@@ -3851,6 +4190,7 @@ impl DesktopApp {
             .child(path_editor.cached(StyleRefinement::default().size_full()));
 
         let open_enabled = !self.working;
+        let open_focus = self.action_focus("action:open-repository", cx);
         let open_button = div()
             .id("open-repository")
             .debug_selector(|| "open-repository".into())
@@ -3866,9 +4206,21 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.open_repository(cx)))
+            .action_focus(&open_focus, gpui::Role::Button, "Open repository")
+            .when(!open_enabled, |element| {
+                element.aria_description(
+                    "Disabled: wait for the current repository operation to finish.",
+                )
+            })
             .child("Open");
 
         let refresh_enabled = !self.working && self.repository.is_some();
+        let refresh_focus = self.action_focus("action:refresh-repository", cx);
+        let refresh_disabled_reason = if self.repository.is_none() {
+            "Disabled: open a repository first."
+        } else {
+            "Disabled: wait for the current repository operation to finish."
+        };
         let refresh_button = div()
             .id("refresh-repository")
             .debug_selector(|| "refresh-repository".into())
@@ -3886,6 +4238,10 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.refresh_repository(cx)))
+            .action_focus(&refresh_focus, gpui::Role::Button, "Refresh repository")
+            .when(!refresh_enabled, |element| {
+                element.aria_description(refresh_disabled_reason)
+            })
             .child("Refresh");
 
         div()
@@ -3945,7 +4301,7 @@ impl DesktopApp {
 
     fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = self.repository.as_ref() else {
-            return self.render_welcome();
+            return self.render_welcome(cx);
         };
         div()
             .flex_1()
@@ -3994,6 +4350,10 @@ impl DesktopApp {
             let down_debug = down_id.clone();
             let can_up = enabled && index > 0;
             let can_down = enabled && index + 1 < editor.rows.len();
+            let commit_short = short_oid(&row.commit_oid);
+            let action_focus = self.action_focus(&format!("rebase-action:{index}"), cx);
+            let up_focus = self.action_focus(&format!("rebase-up:{index}"), cx);
+            let down_focus = self.action_focus(&format!("rebase-down:{index}"), cx);
             let row_bg = if action == RebaseTodoAction::Drop {
                 0x141a22
             } else {
@@ -4127,6 +4487,19 @@ impl DesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.cycle_rebase_todo_action(index, cx);
                             }))
+                            .action_focus(
+                                &action_focus,
+                                gpui::Role::Button,
+                                format!(
+                                    "Change rebase action for {commit_short}: currently {}",
+                                    action.label()
+                                ),
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child(action.label()),
                     )
                     .child(subject_column)
@@ -4147,6 +4520,18 @@ impl DesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.move_rebase_todo_row(index, -1, cx);
                             }))
+                            .action_focus(
+                                &up_focus,
+                                gpui::Role::Button,
+                                format!("Move commit {commit_short} up"),
+                            )
+                            .when(!can_up, |element| {
+                                element.aria_description(if enabled {
+                                    "Disabled: already the first commit in the plan."
+                                } else {
+                                    "Disabled: wait for the current repository operation to finish."
+                                })
+                            })
                             .child("Up"),
                     )
                     .child(
@@ -4168,6 +4553,18 @@ impl DesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.move_rebase_todo_row(index, 1, cx);
                             }))
+                            .action_focus(
+                                &down_focus,
+                                gpui::Role::Button,
+                                format!("Move commit {commit_short} down"),
+                            )
+                            .when(!can_down, |element| {
+                                element.aria_description(if enabled {
+                                    "Disabled: already the last commit in the plan."
+                                } else {
+                                    "Disabled: wait for the current repository operation to finish."
+                                })
+                            })
                             .child("Down"),
                     )
                     .into_any_element(),
@@ -4205,6 +4602,8 @@ impl DesktopApp {
                 .into_any_element()
         };
 
+        let cancel_focus = self.action_focus("action:rebase-todo-cancel", cx);
+        let start_focus = self.action_focus("action:rebase-todo-start", cx);
         div()
             .id("rebase-todo-editor")
             .debug_selector(|| "rebase-todo-editor".into())
@@ -4330,6 +4729,16 @@ impl DesktopApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_rebase_todo(cx);
                                             }))
+                                            .action_focus(
+                                                &cancel_focus,
+                                                gpui::Role::Button,
+                                                "Cancel interactive rebase",
+                                            )
+                                            .when(!enabled, |element| {
+                                                element.aria_description(
+                                                    "Disabled: wait for the current repository operation to finish.",
+                                                )
+                                            })
                                             .child("Cancel"),
                                     )
                                     .child(
@@ -4349,6 +4758,18 @@ impl DesktopApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.request_start_rebase_todo(cx);
                                             }))
+                                            .action_focus(
+                                                &start_focus,
+                                                gpui::Role::Button,
+                                                "Start interactive rebase",
+                                            )
+                                            .when(!can_start, |element| {
+                                                element.aria_description(if enabled {
+                                                    "Disabled: the plan has no commits to replay."
+                                                } else {
+                                                    "Disabled: wait for the current repository operation to finish."
+                                                })
+                                            })
                                             .child("Start interactive rebase"),
                                     ),
                             ),
@@ -4357,8 +4778,8 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn render_welcome(&self) -> AnyElement {
-        div()
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = div()
             .flex_1()
             .min_h(px(0.))
             .flex()
@@ -4399,6 +4820,155 @@ impl DesktopApp {
                             .text_color(rgb(MUTED))
                             .child("No WebView, browser runtime, or Node toolchain is involved."),
                     ),
+            );
+        if !self.recent_repositories.is_empty() {
+            panel = panel.child(self.render_recent_repositories(cx));
+        }
+        panel.into_any_element()
+    }
+
+    fn render_recent_repositories(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = Vec::with_capacity(self.recent_repositories.len());
+        for record in &self.recent_repositories {
+            let id = record.id;
+            let id_key = id.as_i64() as usize;
+            let title = recent_repository_title(record);
+            let path_label = record.path.to_string_lossy().into_owned();
+            let unavailable = !record.path.is_dir();
+            let open_label = format!("Open recent repository: {path_label}");
+            let remove_label = format!("Remove from recent repositories: {path_label}");
+            let open_focus = self.action_focus(&recent_repository_open_focus_key(id), cx);
+            let remove_focus = self.action_focus(&recent_repository_remove_focus_key(id), cx);
+            let open_description = if self.working {
+                "Disabled: wait for the current repository operation to finish."
+            } else if unavailable {
+                "Unavailable: the saved folder is missing or inaccessible."
+            } else {
+                ""
+            };
+            let remove_description = if self.working {
+                "Disabled: wait for the current repository operation to finish."
+            } else {
+                ""
+            };
+
+            let open_button = div()
+                .id(("recent-open", id_key))
+                .debug_selector(move || format!("recent-open-{}", id.as_i64()))
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(if unavailable { BORDER } else { ACCENT }))
+                .bg(rgb(if unavailable { PANEL } else { 0x16283f }))
+                .text_size(px(12.))
+                .text_color(rgb(if unavailable { MUTED } else { TEXT }))
+                .when(!unavailable && !self.working, |element| {
+                    element.cursor(CursorStyle::PointingHand)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_recent_repository(id, window, cx)
+                }))
+                .action_focus(&open_focus, gpui::Role::Button, open_label)
+                .when(!open_description.is_empty(), |element| {
+                    element.aria_description(open_description)
+                })
+                .child("Open");
+
+            let remove_button = div()
+                .id(("recent-remove", id_key))
+                .debug_selector(move || format!("recent-remove-{}", id.as_i64()))
+                .h(px(30.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+                .text_size(px(12.))
+                .text_color(rgb(if self.working { MUTED } else { TEXT }))
+                .when(!self.working, |element| {
+                    element.cursor(CursorStyle::PointingHand)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.forget_recent_repository(id, window, cx)
+                }))
+                .action_focus(&remove_focus, gpui::Role::Button, remove_label)
+                .when(!remove_description.is_empty(), |element| {
+                    element.aria_description(remove_description)
+                })
+                .child("Remove");
+
+            rows.push(
+                div()
+                    .id(("recent-repository-row", id_key))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(if unavailable { 0x5b2a2f } else { BORDER }))
+                    .bg(rgb(PANEL_ALT))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if unavailable { MUTED } else { TEXT }))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(path_label),
+                            )
+                            .when(unavailable, |element| {
+                                element.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(RED))
+                                        .child("Folder not found"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .gap_2()
+                            .child(open_button)
+                            .child(remove_button),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(muted_label("RECENT REPOSITORIES"))
+            .child(
+                div()
+                    .id("recent-repositories-list")
+                    .debug_selector(|| "recent-repositories-list".into())
+                    .role(gpui::Role::List)
+                    .aria_label("Recent repositories")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows),
             )
             .into_any_element()
     }
@@ -4509,6 +5079,14 @@ impl DesktopApp {
         let branch_focus = branch_editor.read(cx).focus_handle.clone();
         let branch_focused = branch_focus.is_focused(window);
         let create_enabled = !self.working && !view.branch.unborn && view.operation.is_none();
+        let create_focus = self.action_focus("action:create-branch", cx);
+        let create_disabled_reason = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else if view.branch.unborn {
+            "Disabled: create the first commit before adding a branch."
+        } else {
+            "Disabled: finish or abort the current operation before adding a branch."
+        };
         let branch_input = div()
             .id("branch-name-input")
             .debug_selector(|| "branch-name-input".into())
@@ -4553,6 +5131,10 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.request_create_branch(cx)))
+            .action_focus(&create_focus, gpui::Role::Button, "Create branch")
+            .when(!create_enabled, |element| {
+                element.aria_description(create_disabled_reason)
+            })
             .child("Create");
         let create_branch_row = div()
             .flex_none()
@@ -4597,6 +5179,17 @@ impl DesktopApp {
                 .upstream
                 .clone()
                 .unwrap_or_else(|| branch.full_name.clone());
+            let branch_description = format!(
+                "{}Upstream {upstream}",
+                if branch.is_head {
+                    "Current branch. "
+                } else if is_remote {
+                    "Remote branch. "
+                } else {
+                    ""
+                }
+            );
+            let row_focus = self.action_focus(&format!("branch:{}", branch.full_name), cx);
             let mut row = div()
                 .id(("branch-row", index))
                 .debug_selector(|| format!("branch-row-{index}"))
@@ -4617,6 +5210,13 @@ impl DesktopApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select_branch(full_name.clone(), cx);
                 }))
+                .action_focus(
+                    &row_focus,
+                    gpui::Role::ListItem,
+                    format!("Branch: {}", branch.name),
+                )
+                .aria_selected(active)
+                .aria_description(branch_description)
                 .child(
                     div()
                         .flex_1()
@@ -4662,6 +5262,12 @@ impl DesktopApp {
                 let checkout_full_name = branch.full_name.clone();
                 let merge_full_name = branch.full_name.clone();
                 let delete_full_name = branch.full_name.clone();
+                let checkout_focus =
+                    self.action_focus(&format!("branch-checkout:{}", branch.full_name), cx);
+                let merge_focus =
+                    self.action_focus(&format!("branch-merge:{}", branch.full_name), cx);
+                let delete_focus =
+                    self.action_focus(&format!("branch-delete:{}", branch.full_name), cx);
                 row = row
                     .child(
                         div()
@@ -4683,6 +5289,16 @@ impl DesktopApp {
                                 cx.stop_propagation();
                                 this.request_switch_branch(checkout_full_name.clone(), cx);
                             }))
+                            .action_focus(
+                                &checkout_focus,
+                                gpui::Role::Button,
+                                format!("Checkout {}", branch.name),
+                            )
+                            .when(!actions_enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Checkout"),
                     )
                     .child(
@@ -4705,6 +5321,16 @@ impl DesktopApp {
                                 cx.stop_propagation();
                                 this.request_merge_branch(merge_full_name.clone(), cx);
                             }))
+                            .action_focus(
+                                &merge_focus,
+                                gpui::Role::Button,
+                                format!("Merge {}", branch.name),
+                            )
+                            .when(!actions_enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Merge"),
                     )
                     .child(
@@ -4730,6 +5356,16 @@ impl DesktopApp {
                                     cx,
                                 );
                             }))
+                            .action_focus(
+                                &delete_focus,
+                                gpui::Role::Button,
+                                format!("Delete {}", branch.name),
+                            )
+                            .when(!actions_enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Delete"),
                     );
             }
@@ -4751,6 +5387,8 @@ impl DesktopApp {
             div()
                 .id("branches-scroll")
                 .debug_selector(|| "branches-scroll".into())
+                .role(gpui::Role::List)
+                .aria_label("Branches")
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -4840,6 +5478,13 @@ impl DesktopApp {
         let full_name = target.full_name.clone();
         let todo_full_name = target.full_name.clone();
         let selected_mode = self.rebase_empty_mode;
+        let disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else if view.branch.unborn {
+            "Disabled: create a first commit before rebasing."
+        } else {
+            "Disabled: check out a branch before rebasing onto another branch."
+        };
         let mut mode_buttons: Vec<AnyElement> = Vec::new();
         for mode in [
             RebaseEmptyMode::Drop,
@@ -4854,6 +5499,7 @@ impl DesktopApp {
             };
             let id = format!("rebase-empty-mode-{slug}");
             let debug = id.clone();
+            let focus = self.action_focus(&format!("rebase-mode:{slug}"), cx);
             mode_buttons.push(
                 div()
                     .id(id)
@@ -4871,10 +5517,25 @@ impl DesktopApp {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.set_rebase_empty_mode(mode, cx)),
                     )
+                    .action_focus(
+                        &focus,
+                        gpui::Role::RadioButton,
+                        format!("Empty commit mode: {}", rebase_empty_mode_name(mode)),
+                    )
+                    .aria_toggled(if selected {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .when(!enabled, |element| {
+                        element.aria_description(disabled_description)
+                    })
                     .child(rebase_empty_mode_name(mode))
                     .into_any_element(),
             );
         }
+        let rebase_focus = self.action_focus("action:rebase-branch", cx);
+        let todo_focus = self.action_focus("action:rebase-todo-open", cx);
         div()
             .id("rebase-branch-action")
             .debug_selector(|| "rebase-branch-action".into())
@@ -4952,6 +5613,14 @@ impl DesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_rebase_branch_confirmation(full_name.clone(), cx)
                             }))
+                            .action_focus(
+                                &rebase_focus,
+                                gpui::Role::Button,
+                                format!("Rebase onto {}", target.name),
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(disabled_description)
+                            })
                             .child("Rebase onto"),
                     )
                     .child(
@@ -4974,6 +5643,14 @@ impl DesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.request_open_rebase_todo(todo_full_name.clone(), cx)
                             }))
+                            .action_focus(
+                                &todo_focus,
+                                gpui::Role::Button,
+                                format!("Edit todo for {}", target.name),
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(disabled_description)
+                            })
                             .child("Edit todo..."),
                     ),
             )
@@ -4987,6 +5664,8 @@ impl DesktopApp {
     ) -> AnyElement {
         let display_name = full_name.strip_prefix("refs/heads/").unwrap_or(full_name);
         let enabled = !self.working;
+        let cancel_focus = self.action_focus("action:cancel-delete-branch", cx);
+        let confirm_focus = self.action_focus("action:confirm-delete-branch", cx);
         div()
             .id("branch-delete-confirmation")
             .debug_selector(|| "branch-delete-confirmation".into())
@@ -5038,6 +5717,16 @@ impl DesktopApp {
                                 element.cursor(CursorStyle::PointingHand)
                             })
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_delete_branch(cx)))
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                "Cancel branch deletion",
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -5055,6 +5744,16 @@ impl DesktopApp {
                                 element.cursor(CursorStyle::PointingHand)
                             })
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_branch(cx)))
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                format!("Delete branch {display_name}"),
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Delete branch"),
                     ),
             )
@@ -5103,6 +5802,8 @@ impl DesktopApp {
         } else {
             div()
                 .id("changes-scroll")
+                .role(gpui::Role::List)
+                .aria_label("Changed files")
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -5176,6 +5877,13 @@ impl DesktopApp {
             } else {
                 commit.subject.clone()
             };
+            let row_focus = self.action_focus(&format!("commit:{}", commit.oid), cx);
+            let row_label = format!("Commit {short}: {subject}");
+            let mut row_description =
+                format!("{short} · {} · {}", commit.author_name, commit.authored_at);
+            if in_cherry_pick_range {
+                row_description.push_str(". Included in the selected Cherry-pick range.");
+            }
             commit_rows.push(
                 div()
                     .id(("commit-row", index))
@@ -5199,6 +5907,9 @@ impl DesktopApp {
                             this.select_commit(clicked_oid.clone(), cx);
                         }
                     }))
+                    .action_focus(&row_focus, gpui::Role::ListItem, row_label)
+                    .aria_selected(is_selected || in_cherry_pick_range)
+                    .aria_description(row_description.clone())
                     .child(
                         div()
                             .text_color(rgb(0xdbe6f1))
@@ -5210,10 +5921,7 @@ impl DesktopApp {
                             .text_size(px(10.))
                             .text_color(rgb(MUTED))
                             .whitespace_nowrap()
-                            .child(format!(
-                                "{short} · {} · {}",
-                                commit.author_name, commit.authored_at
-                            )),
+                            .child(row_description),
                     )
                     .into_any_element(),
             );
@@ -5232,6 +5940,8 @@ impl DesktopApp {
             div()
                 .id("history-scroll")
                 .debug_selector(|| "history-scroll".into())
+                .role(gpui::Role::List)
+                .aria_label("History")
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
@@ -5367,7 +6077,7 @@ impl DesktopApp {
                     .text_size(px(11.))
                     .text_color(rgb(if enabled { 0xc9d1d9 } else { MUTED }))
                     .whitespace_normal()
-                    .child(hint),
+                    .child(hint.clone()),
             );
         if let Some(range) = active_range {
             let oldest = short_oid(&range[0]);
@@ -5385,6 +6095,14 @@ impl DesktopApp {
                     )),
             );
         }
+        let cherry_focus = self.action_focus("action:cherry-pick-commit", cx);
+        let revert_focus = self.action_focus("action:revert-commit", cx);
+        let allow_empty_focus = self.action_focus("action:cherry-pick-allow-empty", cx);
+        let disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish.".to_owned()
+        } else {
+            format!("Disabled: {hint}")
+        };
         let mut buttons = div().flex().items_center().gap_2().child(
             div()
                 .id("cherry-pick-commit-button")
@@ -5402,6 +6120,10 @@ impl DesktopApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.request_cherry_pick_commit_confirmation(cherry_oid.clone(), cx)
                 }))
+                .action_focus(&cherry_focus, gpui::Role::Button, cherry_pick_label.clone())
+                .when(!enabled, |element| {
+                    element.aria_description(disabled_description.clone())
+                })
                 .child(cherry_pick_label),
         );
         if range_count.is_none() {
@@ -5422,6 +6144,10 @@ impl DesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.request_revert_commit_confirmation(revert_oid.clone(), cx)
                     }))
+                    .action_focus(&revert_focus, gpui::Role::Button, "Revert")
+                    .when(!enabled, |element| {
+                        element.aria_description(disabled_description.clone())
+                    })
                     .child("Revert"),
             );
         }
@@ -5438,6 +6164,19 @@ impl DesktopApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_cherry_pick_allow_empty(cx)
                     }))
+                    .action_focus(
+                        &allow_empty_focus,
+                        gpui::Role::CheckBox,
+                        "Allow empty cherry-pick commits (--allow-empty)",
+                    )
+                    .aria_toggled(if self.cherry_pick_allow_empty {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .when(!enabled, |element| {
+                        element.aria_description(disabled_description.clone())
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -5504,6 +6243,7 @@ impl DesktopApp {
         let dot_color = change_kind_color(&file.kind);
         let path_label = file.path.clone();
         let selected_for_click = file.path.clone();
+        let select_focus = self.action_focus(&format!("file:{}", file.path), cx);
 
         let mut row = div()
             .id(("file-row", index))
@@ -5530,6 +6270,13 @@ impl DesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_file(selected_for_click.clone(), cx);
                     }))
+                    .action_focus(
+                        &select_focus,
+                        gpui::Role::ListItem,
+                        format!("File: {}", file.path),
+                    )
+                    .aria_selected(selected)
+                    .aria_description(detail.clone())
                     .child(
                         div()
                             .flex()
@@ -5563,6 +6310,7 @@ impl DesktopApp {
         if !file.conflicted {
             if file.unstaged {
                 let path = file.path.clone();
+                let stage_focus = self.action_focus(&format!("stage:{}", file.path), cx);
                 row = row.child(
                     div()
                         .id(("stage-button", index))
@@ -5580,11 +6328,22 @@ impl DesktopApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_stage(path.clone(), cx);
                         }))
+                        .action_focus(
+                            &stage_focus,
+                            gpui::Role::Button,
+                            format!("Stage {}", file.path),
+                        )
+                        .when(self.working, |element| {
+                            element.aria_description(
+                                "Disabled: wait for the current repository operation to finish.",
+                            )
+                        })
                         .child("Stage"),
                 );
             }
             if file.staged {
                 let path = file.path.clone();
+                let unstage_focus = self.action_focus(&format!("unstage:{}", file.path), cx);
                 row = row.child(
                     div()
                         .id(("unstage-button", index))
@@ -5602,11 +6361,22 @@ impl DesktopApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_unstage(path.clone(), cx);
                         }))
+                        .action_focus(
+                            &unstage_focus,
+                            gpui::Role::Button,
+                            format!("Unstage {}", file.path),
+                        )
+                        .when(self.working, |element| {
+                            element.aria_description(
+                                "Disabled: wait for the current repository operation to finish.",
+                            )
+                        })
                         .child("Unstage"),
                 );
             }
             if file.unstaged && file.original_path.is_none() {
                 let path = file.path.clone();
+                let discard_focus = self.action_focus(&format!("discard:{}", file.path), cx);
                 row = row.child(
                     div()
                         .id(("discard-button", index))
@@ -5624,11 +6394,22 @@ impl DesktopApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_discard_confirmation(path.clone(), cx);
                         }))
+                        .action_focus(
+                            &discard_focus,
+                            gpui::Role::Button,
+                            format!("Discard {}", file.path),
+                        )
+                        .when(self.working, |element| {
+                            element.aria_description(
+                                "Disabled: wait for the current repository operation to finish.",
+                            )
+                        })
                         .child("Discard"),
                 );
             }
         } else {
             let path = file.path.clone();
+            let resolve_focus = self.action_focus(&format!("resolve:{}", file.path), cx);
             row = row.child(
                 div()
                     .id(("resolve-button", index))
@@ -5646,6 +6427,16 @@ impl DesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.request_mark_conflict_resolved(path.clone(), cx);
                     }))
+                    .action_focus(
+                        &resolve_focus,
+                        gpui::Role::Button,
+                        format!("Mark resolved: {}", file.path),
+                    )
+                    .when(self.working, |element| {
+                        element.aria_description(
+                            "Disabled: wait for the current repository operation to finish.",
+                        )
+                    })
                     .child("Mark resolved"),
             );
         }
@@ -5673,6 +6464,8 @@ impl DesktopApp {
         } else {
             "Discard unstaged changes"
         };
+        let cancel_focus = self.action_focus("action:cancel-discard", cx);
+        let confirm_focus = self.action_focus("action:confirm-discard", cx);
 
         div()
             .id("discard-confirmation")
@@ -5723,6 +6516,12 @@ impl DesktopApp {
                             .text_color(rgb(TEXT))
                             .cursor(CursorStyle::PointingHand)
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx)))
+                            .action_focus(&cancel_focus, gpui::Role::Button, "Cancel discard")
+                            .when(self.working, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -5738,6 +6537,12 @@ impl DesktopApp {
                             .text_color(rgb(0xffffff))
                             .cursor(CursorStyle::PointingHand)
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_discard(cx)))
+                            .action_focus(&confirm_focus, gpui::Role::Button, confirm_label)
+                            .when(self.working, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child(confirm_label),
                     ),
             )
@@ -5842,37 +6647,45 @@ impl DesktopApp {
         let mut mode_buttons: Vec<AnyElement> = Vec::new();
         if let Some(file) = selected_file {
             if file.unstaged {
+                let focus = self.action_focus("diff-mode:unstaged", cx);
                 mode_buttons.push(diff_mode_button(
                     "Unstaged",
                     false,
                     self.diff_staged == Some(false),
                     !self.working,
+                    &focus,
                     cx,
                 ));
             }
             if file.staged {
+                let focus = self.action_focus("diff-mode:staged", cx);
                 mode_buttons.push(diff_mode_button(
                     "Staged",
                     true,
                     self.diff_staged == Some(true),
                     !self.working,
+                    &focus,
                     cx,
                 ));
             }
         }
         if selected_conflict {
+            let focus = self.action_focus("conflict-mode:stages", cx);
             mode_buttons.push(conflict_mode_button(
                 "Stages",
                 false,
                 !self.conflict_show_combined_diff,
                 !self.working,
+                &focus,
                 cx,
             ));
+            let focus = self.action_focus("conflict-mode:combined", cx);
             mode_buttons.push(conflict_mode_button(
                 "Combined diff",
                 true,
                 self.conflict_show_combined_diff,
                 !self.working,
+                &focus,
                 cx,
             ));
         }
@@ -5991,6 +6804,12 @@ impl DesktopApp {
                     if hunk_action_supported {
                         let select_id = format!("select-hunk-{hunk_index}");
                         let select_debug = select_id.clone();
+                        let select_focus =
+                            self.action_focus(&format!("select-hunk:{hunk_index}"), cx);
+                        let hunk_action_focus =
+                            self.action_focus(&format!("hunk-action:{hunk_index}"), cx);
+                        let hunk_disabled_description =
+                            "Disabled: wait for the current repository operation to finish.";
                         header = header.child(
                             div()
                                 .id(select_id)
@@ -6021,6 +6840,19 @@ impl DesktopApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_hunk_selection(hunk_index, cx);
                                 }))
+                                .action_focus(
+                                    &select_focus,
+                                    gpui::Role::CheckBox,
+                                    format!("Select hunk {}", hunk_index + 1),
+                                )
+                                .aria_toggled(if hunk_selected {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .when(!hunk_action_enabled, |element| {
+                                    element.aria_description(hunk_disabled_description)
+                                })
                                 .child(if hunk_selected { "Selected" } else { "Select" }),
                         );
                         let action_id = format!(
@@ -6052,6 +6884,18 @@ impl DesktopApp {
                                         this.request_stage_hunk(hunk_index, cx);
                                     }
                                 }))
+                                .action_focus(
+                                    &hunk_action_focus,
+                                    gpui::Role::Button,
+                                    format!(
+                                        "{} hunk {}",
+                                        if source_staged { "Unstage" } else { "Stage" },
+                                        hunk_index + 1
+                                    ),
+                                )
+                                .when(!hunk_action_enabled, |element| {
+                                    element.aria_description(hunk_disabled_description)
+                                })
                                 .child(if source_staged {
                                     "Unstage hunk"
                                 } else {
@@ -6194,6 +7038,13 @@ impl DesktopApp {
                         format!("{count} hunk(s) selected")
                     };
                     let enabled = !self.working && !boundary_warning;
+                    let clear_focus = self.action_focus(&format!("action:{clear_id}"), cx);
+                    let batch_focus = self.action_focus(&format!("action:{batch_id}"), cx);
+                    let batch_disabled_description = if boundary_warning {
+                        "Disabled: the selected lines cross a no-final-newline boundary. Include the paired change or select the whole hunk."
+                    } else {
+                        "Disabled: wait for the current repository operation to finish."
+                    };
                     body_children.push(
                         div()
                             .w_full()
@@ -6261,9 +7112,24 @@ impl DesktopApp {
                                             .when(enabled, |element| {
                                                 element.cursor(CursorStyle::PointingHand)
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.clear_diff_selection(cx);
+                                                // Clicking a control used to leave the diff
+                                                // focused (the button was not a tab stop);
+                                                // keep arrow/Shift selection working right
+                                                // after Clear selection from mouse or keyboard.
+                                                this.diff_keyboard_focus.focus(window, cx);
                                             }))
+                                            .action_focus(
+                                                &clear_focus,
+                                                gpui::Role::Button,
+                                                "Clear selection",
+                                            )
+                                            .when(self.working, |element| {
+                                                element.aria_description(
+                                                    "Disabled: wait for the current repository operation to finish.",
+                                                )
+                                            })
                                             .child("Clear selection"),
                                     )
                                     .child(
@@ -6287,6 +7153,14 @@ impl DesktopApp {
                                                     this.request_selected_hunks(cx);
                                                 }
                                             }))
+                                            .action_focus(
+                                                &batch_focus,
+                                                gpui::Role::Button,
+                                                batch_label.clone(),
+                                            )
+                                            .when(!enabled, |element| {
+                                                element.aria_description(batch_disabled_description)
+                                            })
                                             .child(batch_label),
                                     ),
                             )
@@ -6482,6 +7356,7 @@ impl DesktopApp {
                 window,
                 cx,
             )
+            .with_scroll_handle(self.conflict_editor_scroll.clone())
         });
         if self.conflict_editor_path.as_deref() != Some(details.path.as_str())
             || self.conflict_editor_baseline.is_none()
@@ -6508,6 +7383,20 @@ impl DesktopApp {
             "MATCHES WORKTREE"
         };
         let status_color = if dirty { AMBER } else { MUTED };
+        let save_focus = self.action_focus("action:save-conflict-draft", cx);
+        let discard_focus = self.action_focus("action:discard-conflict-draft", cx);
+        let save_disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else if has_pending {
+            "Disabled: confirm or cancel the pending save first."
+        } else {
+            "Disabled: edit the conflict file to create a draft first."
+        };
+        let discard_disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else {
+            "Disabled: there is no unsaved draft to discard."
+        };
         let help = if !details.worktree_present {
             "The working-tree file is missing on disk. Text saved here creates the file. The Git index stays unmerged, so you must still select Mark resolved afterward."
         } else {
@@ -6536,6 +7425,7 @@ impl DesktopApp {
             .border_color(rgb(if editor_focused { ACCENT } else { BORDER }))
             .bg(rgb(INPUT_BG))
             .cursor(CursorStyle::IBeam)
+            .track_scroll(&self.conflict_editor_scroll)
             .overflow_y_scroll()
             .line_height(px(18.))
             .text_size(px(12.))
@@ -6559,6 +7449,10 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.request_save_conflict_draft(cx)))
+            .action_focus(&save_focus, gpui::Role::Button, "Save changes")
+            .when(!save_enabled, |element| {
+                element.aria_description(save_disabled_description)
+            })
             .child("Save changes");
 
         let discard_button = div()
@@ -6577,6 +7471,10 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.discard_conflict_draft(cx)))
+            .action_focus(&discard_focus, gpui::Role::Button, "Discard draft")
+            .when(!discard_enabled, |element| {
+                element.aria_description(discard_disabled_description)
+            })
             .child("Discard draft");
 
         let mut section = div()
@@ -6641,6 +7539,8 @@ impl DesktopApp {
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let cancel_focus = self.action_focus("action:cancel-save-conflict-draft", cx);
+        let confirm_focus = self.action_focus("action:confirm-save-conflict-draft", cx);
         div()
             .id("conflict-save-confirmation")
             .debug_selector(|| "conflict-save-confirmation".into())
@@ -6694,6 +7594,12 @@ impl DesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_save_conflict_draft(cx)
                             }))
+                            .action_focus(&cancel_focus, gpui::Role::Button, "Cancel save")
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -6713,6 +7619,12 @@ impl DesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_save_conflict_draft(cx)
                             }))
+                            .action_focus(&confirm_focus, gpui::Role::Button, "Confirm save")
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Confirm save"),
                     ),
             )
@@ -6744,20 +7656,24 @@ impl DesktopApp {
         };
         let mut buttons = div().flex().items_center().gap_2();
         if ours_available {
+            let focus = self.action_focus("action:take-ours", cx);
             buttons = buttons.child(take_conflict_side_button(
                 "Take ours",
                 ConflictStageViewKind::Ours,
                 details.path.clone(),
                 !self.working && !draft_dirty,
+                &focus,
                 cx,
             ));
         }
         if theirs_available {
+            let focus = self.action_focus("action:take-theirs", cx);
             buttons = buttons.child(take_conflict_side_button(
                 "Take theirs",
                 ConflictStageViewKind::Theirs,
                 details.path.clone(),
                 !self.working && !draft_dirty,
+                &focus,
                 cx,
             ));
         }
@@ -6793,6 +7709,8 @@ impl DesktopApp {
         let label = pending.stage.label();
         let stage_number = pending.stage.number();
         let enabled = !self.working;
+        let cancel_focus = self.action_focus("action:cancel-take-conflict-side", cx);
+        let confirm_focus = self.action_focus("action:confirm-take-conflict-side", cx);
         div()
             .id("take-conflict-side-confirmation")
             .debug_selector(|| "take-conflict-side-confirmation".into())
@@ -6845,6 +7763,16 @@ impl DesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_take_conflict_side(cx)
                             }))
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                "Cancel take side",
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -6864,6 +7792,16 @@ impl DesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_take_conflict_side(cx)
                             }))
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                format!("Confirm take {label}"),
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child(format!("Confirm take {label}")),
                     ),
             )
@@ -6976,6 +7914,7 @@ impl DesktopApp {
                 window,
                 cx,
             )
+            .with_scroll_handle(self.message_editor_scroll.clone())
         });
         let message_focus = message_editor.read(cx).focus_handle.clone();
         let message_focused = message_focus.is_focused(window);
@@ -7010,6 +7949,7 @@ impl DesktopApp {
             .border_color(rgb(if message_focused { ACCENT } else { BORDER }))
             .bg(rgb(INPUT_BG))
             .cursor(CursorStyle::IBeam)
+            .track_scroll(&self.message_editor_scroll)
             .overflow_y_scroll()
             .line_height(px(20.))
             .text_size(px(13.))
@@ -7021,6 +7961,27 @@ impl DesktopApp {
             MUTED
         } else {
             TEXT
+        };
+        let amend_focus = self.action_focus("action:amend-toggle", cx);
+        let amend_disabled = self.working || unborn || operation_in_progress.is_some();
+        let amend_disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else if unborn {
+            "Disabled: the first commit cannot be amended."
+        } else {
+            "Disabled: finish or abort the current operation first."
+        };
+        let commit_focus = self.action_focus("action:commit", cx);
+        let commit_disabled_description = if self.working {
+            "Disabled: wait for the current repository operation to finish."
+        } else if operation_in_progress.is_some() {
+            "Disabled: finish or abort the current operation first."
+        } else if conflicts > 0 {
+            "Disabled: resolve conflicted files before committing."
+        } else if !self.amend && staged == 0 {
+            "Disabled: stage files before committing."
+        } else {
+            "Disabled: this commit is not available."
         };
         let checkbox = div()
             .id("amend-toggle")
@@ -7044,6 +8005,15 @@ impl DesktopApp {
                 this.amend = !this.amend;
                 cx.notify();
             }))
+            .action_focus(&amend_focus, gpui::Role::CheckBox, "Amend last commit")
+            .aria_toggled(if is_amend {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .when(amend_disabled, |element| {
+                element.aria_description(amend_disabled_description)
+            })
             .child(
                 div()
                     .flex_none()
@@ -7095,6 +8065,10 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.request_commit(cx)))
+            .action_focus(&commit_focus, gpui::Role::Button, commit_label)
+            .when(!commit_enabled, |element| {
+                element.aria_description(commit_disabled_description)
+            })
             .child(commit_label);
 
         panel_style()
@@ -7331,6 +8305,18 @@ impl DesktopApp {
             let quit_debug = quit_id.clone();
             let abort_id = format!("abort-{label}-button");
             let abort_debug = abort_id.clone();
+            let continue_focus = self.action_focus(&format!("action:{continue_id}"), cx);
+            let keep_empty_focus = self.action_focus("action:keep-empty-rebase", cx);
+            let skip_focus = self.action_focus(&format!("action:{skip_id}"), cx);
+            let quit_focus = self.action_focus(&format!("action:{quit_id}"), cx);
+            let abort_focus = self.action_focus(&format!("action:{abort_id}"), cx);
+            let action_disabled_description =
+                "Disabled: wait for the current repository operation to finish.";
+            let continue_disabled_description = if self.working {
+                action_disabled_description
+            } else {
+                "Disabled: resolve all conflicted files before continuing."
+            };
             let mut actions = div().flex().flex_wrap().items_center().gap_2().child(
                 div()
                     .id(continue_id)
@@ -7350,6 +8336,10 @@ impl DesktopApp {
                         element.cursor(CursorStyle::PointingHand)
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.request_continue_operation(cx)))
+                    .action_focus(&continue_focus, gpui::Role::Button, continue_label.clone())
+                    .when(!continue_enabled, |element| {
+                        element.aria_description(continue_disabled_description)
+                    })
                     .child(continue_label),
             );
             if pause_kind == Some(RebasePauseKindView::EmptyCommit) {
@@ -7373,6 +8363,14 @@ impl DesktopApp {
                         .on_click(
                             cx.listener(|this, _, _, cx| this.request_keep_empty_rebase_commit(cx)),
                         )
+                        .action_focus(
+                            &keep_empty_focus,
+                            gpui::Role::Button,
+                            "Keep empty & continue",
+                        )
+                        .when(!keep_enabled, |element| {
+                            element.aria_description(action_disabled_description)
+                        })
                         .child("Keep empty & continue"),
                 );
             }
@@ -7398,6 +8396,14 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_skip_operation_confirmation(cx)
                         }))
+                        .action_focus(
+                            &skip_focus,
+                            gpui::Role::Button,
+                            format!("Skip {label} step"),
+                        )
+                        .when(!action_enabled, |element| {
+                            element.aria_description(action_disabled_description)
+                        })
                         .child(format!("Skip {label} step")),
                 );
             }
@@ -7421,6 +8427,10 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_quit_operation_confirmation(cx)
                         }))
+                        .action_focus(&quit_focus, gpui::Role::Button, format!("Quit {label}"))
+                        .when(!action_enabled, |element| {
+                            element.aria_description(action_disabled_description)
+                        })
                         .child(format!("Quit {label}")),
                 )
                 .child(
@@ -7442,6 +8452,10 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_abort_operation_confirmation(cx)
                         }))
+                        .action_focus(&abort_focus, gpui::Role::Button, format!("Abort {label}"))
+                        .when(!action_enabled, |element| {
+                            element.aria_description(action_disabled_description)
+                        })
                         .child(format!("Abort {label}")),
                 );
             column = column.child(actions);
@@ -7493,6 +8507,7 @@ impl DesktopApp {
                 window,
                 cx,
             )
+            .with_scroll_handle(self.reword_message_editor_scroll.clone())
         });
         let focus_handle = editor.read(cx).focus_handle.clone();
         let focused = focus_handle.is_focused(window);
@@ -7531,6 +8546,7 @@ impl DesktopApp {
                     .border_color(rgb(if focused { ACCENT } else { BORDER }))
                     .bg(rgb(INPUT_BG))
                     .cursor(CursorStyle::IBeam)
+                    .track_scroll(&self.reword_message_editor_scroll)
                     .overflow_y_scroll()
                     .line_height(px(18.))
                     .text_size(px(13.))
@@ -7552,6 +8568,8 @@ impl DesktopApp {
         let cancel_debug = cancel_id.clone();
         let confirm_id = format!("confirm-{action}-{label}");
         let confirm_debug = confirm_id.clone();
+        let cancel_focus = self.action_focus(&format!("action:{cancel_id}"), cx);
+        let confirm_focus = self.action_focus(&format!("action:{confirm_id}"), cx);
         let (heading, detail, confirm_label, confirm_color) = match pending {
             PendingOperationControl::Abort(_) => (
                 format!("Abort the current {label}?"),
@@ -7647,6 +8665,16 @@ impl DesktopApp {
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.cancel_operation_control(cx)),
                             )
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                format!("Cancel {action} {label}"),
+                            )
+                            .when(self.working, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -7664,6 +8692,16 @@ impl DesktopApp {
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.confirm_operation_control(cx)),
                             )
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                confirm_label,
+                            )
+                            .when(self.working, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child(confirm_label),
                     ),
             )
@@ -7760,6 +8798,8 @@ impl DesktopApp {
             }
         };
         let enabled = !self.working;
+        let cancel_focus = self.action_focus("action:cancel-start-operation", cx);
+        let confirm_focus = self.action_focus("action:confirm-start-operation", cx);
         div()
             .id("start-operation-confirmation")
             .debug_selector(|| "start-operation-confirmation".into())
@@ -7808,6 +8848,16 @@ impl DesktopApp {
                             .text_color(rgb(TEXT))
                             .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_start_operation(cx)))
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                "Cancel start operation",
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Cancel"),
                     )
                     .child(
@@ -7825,6 +8875,16 @@ impl DesktopApp {
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.confirm_start_operation(cx)),
                             )
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                "Confirm operation",
+                            )
+                            .when(!enabled, |element| {
+                                element.aria_description(
+                                    "Disabled: wait for the current repository operation to finish.",
+                                )
+                            })
                             .child("Confirm operation"),
                     ),
             )
@@ -8019,18 +9079,126 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);
+    // FocusNext/FocusPrevious are normally handled by the root view's
+    // `on_action` handlers. When an activated control unmounts itself
+    // (Confirm discard, Start interactive rebase, ...) GPUI dispatches the
+    // next action from the window root instead, which bypasses the root view,
+    // so Tab would appear dead. This global listener only runs when no window
+    // handler consumed the action and moves focus once the effect cycle has
+    // settled, which is enough to recover the next tab stop.
+    cx.on_action(|_: &FocusNext, cx: &mut App| {
+        let Some(window) = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next())
+        else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.focus_next(cx));
+        });
+    });
+    cx.on_action(|_: &FocusPrevious, cx: &mut App| {
+        let Some(window) = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next())
+        else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| window.focus_prev(cx));
+        });
+    });
+    bind_text_editor_keys(cx);
+}
+
+fn registry_database_path() -> Option<PathBuf> {
+    let data_dir = if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+        })
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            })
+    }?;
+    Some(
+        data_dir
+            .join(REGISTRY_APP_DIR_NAME)
+            .join(REGISTRY_FILE_NAME),
+    )
+}
+
+fn saved_repository_path(registry: &Registry) -> Result<Option<PathBuf>, RegistryError> {
+    if let Some(raw) = registry.get_preference(REGISTRY_LAST_REPOSITORY_KEY)?
+        && let Ok(id) = raw.parse::<i64>()
+        && let Some(record) = registry.get_repository(RepositoryId::from_raw(id))?
+    {
+        return Ok(Some(record.path));
+    }
+    Ok(registry
+        .list_repositories()?
+        .into_iter()
+        .next()
+        .map(|record| record.path))
+}
+
+fn choose_initial_repository(
+    explicit_path: Option<String>,
+    restored_path: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+) -> (String, bool) {
+    let auto_open = explicit_path.is_some() || restored_path.is_some();
+    let initial_path = explicit_path
+        .or_else(|| restored_path.map(|path| path.to_string_lossy().into_owned()))
+        .or_else(|| current_dir.map(|path| path.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    (initial_path, auto_open)
 }
 
 fn main() {
     let explicit_path = std::env::args().nth(1);
-    let auto_open = explicit_path.is_some();
-    let initial_path = explicit_path
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
+    let (registry, mut registry_error) = match registry_database_path() {
+        Some(path) => match Registry::open(&path) {
+            Ok(registry) => (Some(registry), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "Could not open the repository registry at {}: {error}",
+                    path.display()
+                )),
+            ),
+        },
+        None => (
+            None,
+            Some(
+                "Could not determine the application data directory for the repository registry."
+                    .to_owned(),
+            ),
+        ),
+    };
+    let mut restored_path = None;
+    if explicit_path.is_none()
+        && let Some(registry) = registry.as_ref()
+    {
+        match saved_repository_path(registry) {
+            Ok(Some(path)) if path.is_dir() => restored_path = Some(path),
+            Ok(_) => {}
+            Err(error) => {
+                registry_error = Some(format!("Could not read the saved repositories: {error}"));
+            }
+        }
+    }
+    let (initial_path, auto_open) =
+        choose_initial_repository(explicit_path, restored_path, std::env::current_dir().ok());
 
     application().run(move |cx: &mut App| {
         bind_keys(cx);
@@ -8045,8 +9213,22 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            move |_, cx| {
-                let app = cx.new(|cx| DesktopApp::new(cx, initial_path));
+            move |window, cx| {
+                let app =
+                    cx.new(|cx| DesktopApp::new_with_registry(window, cx, initial_path, registry));
+                if let Some(error) = registry_error {
+                    app.update(cx, |app, cx| {
+                        app.error = Some(UiError::local(
+                            "registry_unavailable",
+                            error,
+                            REGISTRY_UNAVAILABLE_RECOVERY,
+                        ));
+                        app.status_message =
+                            "Repository registry unavailable; continuing without saved repositories."
+                                .into();
+                        cx.notify();
+                    });
+                }
                 if auto_open {
                     app.update(cx, |app, cx| app.open_repository(cx));
                 }
@@ -8396,12 +9578,26 @@ mod tests {
         repository
     }
 
-    fn add_app(cx: &mut TestAppContext) -> (Entity<DesktopApp>, &mut VisualTestContext) {
+    fn add_app_with_registry(
+        cx: &mut TestAppContext,
+        initial_path: String,
+        registry: Option<Registry>,
+    ) -> (Entity<DesktopApp>, &mut VisualTestContext) {
         // Git runs through a real Tokio worker and OS processes, outside GPUI's
         // deterministic executor. Parking lets the test wait for those tasks.
         cx.executor().allow_parking();
         cx.update(bind_keys);
-        cx.add_window_view(|_, cx| DesktopApp::new(cx, String::new()))
+        cx.add_window_view(move |window, cx| {
+            DesktopApp::new_with_registry(window, cx, initial_path, registry)
+        })
+    }
+
+    fn add_app(cx: &mut TestAppContext) -> (Entity<DesktopApp>, &mut VisualTestContext) {
+        add_app_with_registry(
+            cx,
+            String::new(),
+            Some(Registry::open_in_memory().expect("in-memory repository registry")),
+        )
     }
 
     fn app_state<T>(
@@ -8425,6 +9621,19 @@ mod tests {
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("missing debug selector `{selector}`"));
         cx.simulate_click(bounds.center(), modifiers);
+    }
+
+    /// Click inside the editor's top-left padding. Pointer placement now moves
+    /// the caret, so a click at the center of a tall editor lands on a later
+    /// line; this reaches the start of the first line for draft-entry tests.
+    fn click_editor_start(cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug selector `{selector}`"));
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(6.), bounds.top() + px(6.)),
+            Modifiers::none(),
+        );
     }
 
     fn press_keys(cx: &mut VisualTestContext, keys: &str) {
@@ -8451,6 +9660,67 @@ mod tests {
             .find(|(_, node)| node["aria"]["label"].as_str() == Some(label))
             .map(|(_, node)| node)
             .unwrap_or_else(|| panic!("missing accessibility node with label `{label}`"))
+    }
+
+    /// Returns the accessible name of whichever control currently owns
+    /// keyboard focus. Unlabeled focus is reported as `<unlabeled>` so tests
+    /// fail loudly when a tab stop has no name.
+    fn focused_accessible_label(cx: &mut VisualTestContext) -> String {
+        let tree = accessibility_tree(cx);
+        let Some(id) = tree["gpui_focus"].as_str() else {
+            return "<none>".to_owned();
+        };
+        tree["nodes"][id]["aria"]["label"]
+            .as_str()
+            .unwrap_or("<unlabeled>")
+            .to_owned()
+    }
+
+    /// Presses Tab until the control with `label` has keyboard focus.
+    fn tab_until(cx: &mut VisualTestContext, label: &str) {
+        let mut visited = Vec::new();
+        for _ in 0..250 {
+            let current = focused_accessible_label(cx);
+            if current == label {
+                return;
+            }
+            visited.push(current);
+            press_keys(cx, "tab");
+        }
+        panic!("Tab never reached `{label}`; visited {visited:?}");
+    }
+
+    /// Presses Shift+Tab until the control with `label` has keyboard focus.
+    fn shift_tab_until(cx: &mut VisualTestContext, label: &str) {
+        let mut visited = Vec::new();
+        for _ in 0..250 {
+            let current = focused_accessible_label(cx);
+            if current == label {
+                return;
+            }
+            visited.push(current);
+            press_keys(cx, "shift-tab");
+        }
+        panic!("Shift+Tab never reached `{label}`; visited {visited:?}");
+    }
+
+    /// Dispatches a complete keyboard activation: key-down through the normal
+    /// keystroke path and the matching key-up, which is when GPUI activates a
+    /// focused clickable element. Text-input Enter handling only needs the
+    /// key-down path used by `press_keys` and is unaffected.
+    fn activate_with_key(cx: &mut VisualTestContext, key: &'static str) {
+        press_keys(cx, key);
+        let keystroke = gpui::Keystroke::parse(key).expect("valid activation keystroke");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+
+    fn assert_focused_label(cx: &mut VisualTestContext, expected: &str) {
+        assert_eq!(
+            focused_accessible_label(cx),
+            expected,
+            "unexpected control has keyboard focus"
+        );
     }
 
     fn scroll_into_view(
@@ -10839,7 +12109,7 @@ mod tests {
         );
 
         scroll_into_view(cx, "conflict-editor-input", "conflict-details");
-        click(cx, "conflict-editor-input");
+        click_editor_start(cx, "conflict-editor-input");
         cx.simulate_input("UNSAVED ");
         assert_idle(&app, cx);
         let with_prefix = app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone());
@@ -10969,7 +12239,7 @@ mod tests {
         assert_eq!(cx.debug_bounds("conflict-save-confirmation"), None);
 
         scroll_into_view(cx, "conflict-editor-input", "conflict-details");
-        click(cx, "conflict-editor-input");
+        click_editor_start(cx, "conflict-editor-input");
         cx.simulate_keystrokes("home");
         for _ in 0..initial_editor.chars().count() {
             cx.simulate_keystrokes("delete");
@@ -11129,7 +12399,7 @@ mod tests {
 
         let initial_revision = app_state(&app, cx, |app| app.repository.as_ref().unwrap().revision);
         scroll_into_view(cx, "conflict-editor-input", "conflict-details");
-        click(cx, "conflict-editor-input");
+        click_editor_start(cx, "conflict-editor-input");
         cx.simulate_input("MY DRAFT ");
         assert_idle(&app, cx);
         let draft = app.read_with(cx, |app, cx| app.conflict_editor_value.read(cx).clone());
@@ -13266,38 +14536,31 @@ mod tests {
                 app.read_with(cx, |app, _| app.diff_keyboard_focus.is_focused(window))
             })
         };
-        let focused_label = |cx: &mut VisualTestContext| {
-            let tree = accessibility_tree(cx);
-            let Some(id) = tree["gpui_focus"].as_str() else {
-                return "<none>".to_owned();
-            };
-            tree["nodes"][id]["aria"]["label"]
-                .as_str()
-                .unwrap_or("<unlabeled>")
-                .to_owned()
-        };
 
-        // Typing the repository path left that input focused; make it explicit
-        // after clicking the non-focusable file row.
+        // Clicking the tracked file row focuses it. Move explicitly back to the
+        // path input so the traversal starts from the top of the window.
+        assert_focused_label(cx, "File: notes.txt");
         click(cx, "repository-path-input");
         cx.run_until_parked();
+        assert_focused_label(cx, "Repository path");
 
         press_keys(cx, "tab");
-        assert_eq!(
-            focused_label(cx),
-            "New branch name",
-            "Tab from the path input should focus the branch-name input"
-        );
+        assert_focused_label(cx, "Open repository");
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "Refresh repository");
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "New branch name");
         cx.simulate_input("b");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
             "b",
-            "Tab from the path input should focus the branch-name input"
+            "Tab should land on the branch-name input after the primary buttons"
         );
 
-        press_keys(cx, "tab");
-        assert_eq!(focused_label(cx), "Diff for notes.txt");
+        // Walk the visible order through the action buttons, rows, diff mode,
+        // hunk controls and into the diff itself.
+        tab_until(cx, "Diff for notes.txt");
         assert!(diff_focused(cx), "Tab should focus the diff scroll area");
         press_keys(cx, "down");
         assert_eq!(
@@ -13310,28 +14573,50 @@ mod tests {
             "the diff keyboard bindings should work immediately after tabbing into the diff"
         );
 
+        // The focusable diff container comes before its tabbable hunk
+        // controls. The selection bar that appears once a line is selected
+        // sits before the container in the visible order.
+        for expected in [
+            "Select hunk 1",
+            "Stage hunk 1",
+            "Select hunk 2",
+            "Stage hunk 2",
+            "Select hunk 3",
+            "Stage hunk 3",
+        ] {
+            press_keys(cx, "tab");
+            assert_focused_label(cx, expected);
+        }
         press_keys(cx, "tab");
-        assert_eq!(focused_label(cx), "Commit message");
+        assert_focused_label(cx, "Commit message");
         cx.simulate_input("m");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.message_value.read(cx).clone()),
             "m",
-            "Tab from the diff should focus the commit-message input"
+            "Tab from the hunk controls should focus the commit-message input"
         );
 
         press_keys(cx, "tab");
-        assert_eq!(focused_label(cx), "Repository path");
+        assert_focused_label(cx, "Amend last commit");
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "Commit staged changes");
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "Repository path");
         cx.simulate_input("x");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
             format!("{path_before}x"),
-            "Tab from the commit-message input should wrap to the path input"
+            "Tab from the commit button should wrap to the path input"
         );
 
         press_keys(cx, "shift-tab");
-        assert_eq!(focused_label(cx), "Commit message");
+        assert_focused_label(cx, "Commit staged changes");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Amend last commit");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Commit message");
         cx.simulate_input("n");
         cx.run_until_parked();
         assert_eq!(
@@ -13341,28 +14626,49 @@ mod tests {
         );
 
         press_keys(cx, "shift-tab");
-        assert_eq!(focused_label(cx), "Diff for notes.txt");
+        assert_focused_label(cx, "Stage hunk 3");
+        for expected in [
+            "Select hunk 3",
+            "Stage hunk 2",
+            "Select hunk 2",
+            "Stage hunk 1",
+            "Select hunk 1",
+        ] {
+            press_keys(cx, "shift-tab");
+            assert_focused_label(cx, expected);
+        }
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Diff for notes.txt");
         assert!(
             diff_focused(cx),
             "Shift+Tab should return to the diff scroll area"
         );
         press_keys(cx, "shift-tab");
-        assert_eq!(focused_label(cx), "New branch name");
+        assert_focused_label(cx, "Stage selected lines (1)");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Clear selection");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Unstaged diff");
+        shift_tab_until(cx, "New branch name");
         cx.simulate_input("c");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.branch_name_value.read(cx).clone()),
             "bc",
-            "Shift+Tab from the diff should focus the branch-name input"
+            "Shift+Tab should return to the branch-name input"
         );
         press_keys(cx, "shift-tab");
-        assert_eq!(focused_label(cx), "Repository path");
+        assert_focused_label(cx, "Refresh repository");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Open repository");
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Repository path");
         cx.simulate_input("y");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
             format!("{path_before}xy"),
-            "Shift+Tab from the branch-name input should focus the path input"
+            "Shift+Tab from the branch-name input should walk back through the buttons to the path input"
         );
     }
 
@@ -13404,12 +14710,17 @@ mod tests {
             .expect("diff accessibility description");
         assert!(description.contains("Tab or Shift plus Tab"));
         assert!(description.contains("Use Up and Down"));
+        let changed_line_checkboxes = nodes
+            .values()
+            .filter(|node| {
+                node["aria"]["role"] == "CheckBox"
+                    && node["aria"]["label"].as_str().is_some_and(|label| {
+                        label.starts_with("Added line: ") || label.starts_with("Removed line: ")
+                    })
+            })
+            .count();
         assert_eq!(
-            nodes
-                .values()
-                .filter(|node| node["aria"]["role"] == "CheckBox")
-                .count(),
-            6,
+            changed_line_checkboxes, 6,
             "every changed line should expose a CheckBox accessibility node"
         );
         let addition_node = accessibility_node(nodes, addition_label);
@@ -14704,5 +16015,786 @@ mod tests {
         assert_eq!(repository.git(&["rev-parse", "refs/heads/main"]), main_oid);
         assert_eq!(repository.git(&["branch", "--show-current"]), "feature");
         assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+    }
+
+    #[gpui::test]
+    async fn primary_action_buttons_activate_with_enter_and_space_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = modified_repository();
+        let (app, cx) = add_app(cx);
+        let path = repository.path().to_string_lossy().into_owned();
+
+        click(cx, "repository-path-input");
+        cx.simulate_input(&path);
+        cx.run_until_parked();
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "Open repository");
+
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        let (view, error) = app_state(&app, cx, |app| (app.repository.clone(), app.error.clone()));
+        assert!(error.is_none(), "Enter on Open failed: {error:?}");
+        assert_eq!(
+            view.expect("Enter should open the repository")
+                .branch
+                .head
+                .as_deref(),
+            Some("main")
+        );
+        assert_focused_label(cx, "Open repository");
+
+        press_keys(cx, "tab");
+        assert_focused_label(cx, "Refresh repository");
+        let generation_before = app_state(&app, cx, |app| app.view_generation);
+        activate_with_key(cx, "space");
+        assert_idle(&app, cx);
+        let (error, generation_after, status) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.view_generation,
+                app.status_message.clone(),
+            )
+        });
+        assert!(error.is_none(), "Space on Refresh failed: {error:?}");
+        assert!(
+            generation_after > generation_before,
+            "Space on Refresh should reload the repository view"
+        );
+        assert!(status.contains("refreshed"), "unexpected status: {status}");
+
+        tab_until(cx, "Stage tracked.txt");
+        activate_with_key(cx, "space");
+        assert_idle(&app, cx);
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "tracked.txt"]),
+            "M  tracked.txt"
+        );
+
+        click(cx, "commit-message-input");
+        cx.simulate_input("keyboard commit");
+        cx.run_until_parked();
+        tab_until(cx, "Commit staged changes");
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        let (error, view) = app_state(&app, cx, |app| (app.error.clone(), app.repository.clone()));
+        assert!(error.is_none(), "Enter on Commit failed: {error:?}");
+        assert!(view.expect("repository after commit").files.is_empty());
+        assert_eq!(
+            repository.git(&["log", "-1", "--format=%s"]),
+            "keyboard commit"
+        );
+        assert!(repository.git(&["status", "--porcelain=v1"]).is_empty());
+    }
+
+    #[gpui::test]
+    async fn file_rows_activate_with_enter_and_space_via_gpui(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("alpha.txt", "one\n");
+        repository.write("beta.txt", "one\n");
+        repository.commit("base");
+        repository.write("alpha.txt", "two\n");
+        repository.write("beta.txt", "two\n");
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.files.len(), 2);
+
+        tab_until(cx, "File: alpha.txt");
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        let (selected, diff) = app_state(&app, cx, |app| {
+            (app.selected_file.clone(), app.diff.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("alpha.txt"));
+        assert_eq!(diff.expect("Enter should load a diff").path, "alpha.txt");
+
+        tab_until(cx, "File: beta.txt");
+        activate_with_key(cx, "space");
+        assert_idle(&app, cx);
+        let (selected, diff) = app_state(&app, cx, |app| {
+            (app.selected_file.clone(), app.diff.clone())
+        });
+        assert_eq!(selected.as_deref(), Some("beta.txt"));
+        assert_eq!(diff.expect("Space should load a diff").path, "beta.txt");
+        assert_focused_label(cx, "File: beta.txt");
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        let alpha = accessibility_node(nodes, "File: alpha.txt");
+        assert_eq!(alpha["aria"]["role"], "ListItem");
+        assert_eq!(alpha["aria"]["selected"], false);
+        let beta = accessibility_node(nodes, "File: beta.txt");
+        assert_eq!(beta["aria"]["role"], "ListItem");
+        assert_eq!(beta["aria"]["selected"], true);
+        let actions = beta["aria"]["on_action"]
+            .as_array()
+            .expect("file row on_action list");
+        assert!(actions.iter().any(|action| action == "Click"));
+        assert!(actions.iter().any(|action| action == "Focus"));
+    }
+
+    #[gpui::test]
+    async fn branch_rows_activate_with_enter_and_space_via_gpui(cx: &mut TestAppContext) {
+        let repository = cherry_pick_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+
+        tab_until(cx, "Branch: feature");
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        let (selected, subjects) = app_state(&app, cx, |app| {
+            (
+                app.selected_branch.clone(),
+                app.history
+                    .iter()
+                    .map(|commit| commit.subject.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(selected.as_deref(), Some("refs/heads/feature"));
+        assert_eq!(subjects, vec!["feature work", "base"]);
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        let feature = accessibility_node(nodes, "Branch: feature");
+        assert_eq!(feature["aria"]["role"], "ListItem");
+        assert_eq!(feature["aria"]["selected"], true);
+        assert_eq!(
+            accessibility_node(nodes, "Branch: main")["aria"]["selected"],
+            false
+        );
+        assert_eq!(
+            accessibility_node(nodes, "Branches")["aria"]["role"],
+            "List"
+        );
+
+        tab_until(cx, "Branch: main");
+        activate_with_key(cx, "space");
+        assert_idle(&app, cx);
+        let (selected, subjects) = app_state(&app, cx, |app| {
+            (
+                app.selected_branch.clone(),
+                app.history
+                    .iter()
+                    .map(|commit| commit.subject.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(selected.as_deref(), Some("refs/heads/main"));
+        assert_eq!(subjects, vec!["main work", "base"]);
+        assert_focused_label(cx, "Branch: main");
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, "Branch: main")["aria"]["selected"],
+            true
+        );
+        assert_eq!(
+            accessibility_node(nodes, "Branch: feature")["aria"]["selected"],
+            false
+        );
+    }
+
+    #[gpui::test]
+    async fn history_rows_activate_with_enter_and_space_via_gpui(cx: &mut TestAppContext) {
+        let repository = revert_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.branch.head.as_deref(), Some("main"));
+        let commits = app_state(&app, cx, |app| app.history.clone());
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| commit.subject.as_str())
+                .collect::<Vec<_>>(),
+            vec!["later work", "add feature", "base"]
+        );
+        let label = |commit: &CommitSummaryView| {
+            format!("Commit {}: {}", short_oid(&commit.oid), commit.subject)
+        };
+        let first_label = label(&commits[0]);
+        let second_label = label(&commits[1]);
+
+        tab_until(cx, &first_label);
+        activate_with_key(cx, "enter");
+        let (selected, range) = app_state(&app, cx, |app| {
+            (
+                app.selected_commit.clone(),
+                app.selected_commit_range.clone(),
+            )
+        });
+        assert_eq!(selected.as_deref(), Some(commits[0].oid.as_str()));
+        assert!(range.is_none(), "Enter should select a single history row");
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        let first = accessibility_node(nodes, &first_label);
+        assert_eq!(first["aria"]["role"], "ListItem");
+        assert_eq!(first["aria"]["selected"], true);
+        assert_eq!(accessibility_node(nodes, "History")["aria"]["role"], "List");
+
+        tab_until(cx, &second_label);
+        activate_with_key(cx, "space");
+        let selected = app_state(&app, cx, |app| app.selected_commit.clone());
+        assert_eq!(selected.as_deref(), Some(commits[1].oid.as_str()));
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, &second_label)["aria"]["selected"],
+            true
+        );
+        assert_eq!(
+            accessibility_node(nodes, &first_label)["aria"]["selected"],
+            false
+        );
+
+        // Space on the selected row clears it again, exactly like a mouse
+        // click; Enter selects it once more.
+        activate_with_key(cx, "space");
+        assert_eq!(app_state(&app, cx, |app| app.selected_commit.clone()), None);
+        activate_with_key(cx, "enter");
+        assert_eq!(
+            app_state(&app, cx, |app| app.selected_commit.clone()).as_deref(),
+            Some(commits[1].oid.as_str())
+        );
+    }
+
+    #[gpui::test]
+    async fn keyboard_inline_confirmations_and_toggles_via_gpui(cx: &mut TestAppContext) {
+        let repository = modified_repository();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.files.len(), 1);
+        let before =
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree");
+
+        // Discard, then cancel, entirely from the keyboard.
+        tab_until(cx, "Discard tracked.txt");
+        activate_with_key(cx, "enter");
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_discard.clone()).as_deref(),
+            Some("tracked.txt")
+        );
+        tab_until(cx, "Cancel discard");
+        activate_with_key(cx, "space");
+        assert_eq!(app_state(&app, cx, |app| app.pending_discard.clone()), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree"),
+            before
+        );
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "tracked.txt"]),
+            "M tracked.txt"
+        );
+
+        // Discard again and confirm from the keyboard this time.
+        tab_until(cx, "Discard tracked.txt");
+        activate_with_key(cx, "space");
+        assert!(cx.debug_bounds("discard-confirmation").is_some());
+        tab_until(cx, "Discard unstaged changes");
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        assert_eq!(app_state(&app, cx, |app| app.pending_discard.clone()), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree"),
+            "one\n"
+        );
+        assert!(
+            repository
+                .git(&["status", "--porcelain=v1", "--", "tracked.txt"])
+                .is_empty()
+        );
+
+        // Toggle controls respond to both activation keys and report state.
+        tab_until(cx, "Amend last commit");
+        activate_with_key(cx, "space");
+        assert!(app_state(&app, cx, |app| app.amend));
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        let amend = accessibility_node(nodes, "Amend last commit");
+        assert_eq!(amend["aria"]["role"], "CheckBox");
+        assert_eq!(amend["aria"]["toggled"], "True");
+        activate_with_key(cx, "enter");
+        assert!(!app_state(&app, cx, |app| app.amend));
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, "Amend last commit")["aria"]["toggled"],
+            "False"
+        );
+    }
+
+    #[gpui::test]
+    async fn unmounting_inline_confirmation_restores_focus_to_top_bar_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = modified_repository();
+        let (app, cx) = add_app(cx);
+        open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+
+        // Cancel unmounts both confirmation buttons without starting a write.
+        tab_until(cx, "Discard tracked.txt");
+        activate_with_key(cx, "enter");
+        tab_until(cx, "Cancel discard");
+        activate_with_key(cx, "space");
+        assert_eq!(app_state(&app, cx, |app| app.pending_discard.clone()), None);
+        assert_focused_label(cx, "Refresh repository");
+
+        // Confirm also unmounts the focused button when the write completes.
+        tab_until(cx, "Discard tracked.txt");
+        activate_with_key(cx, "space");
+        tab_until(cx, "Discard unstaged changes");
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+        assert_eq!(app_state(&app, cx, |app| app.pending_discard.clone()), None);
+        assert_eq!(
+            fs::read_to_string(repository.path().join("tracked.txt")).expect("read worktree"),
+            "one\n"
+        );
+        assert_focused_label(cx, "Refresh repository");
+    }
+
+    #[gpui::test]
+    async fn actionable_controls_expose_roles_labels_and_states_via_gpui(cx: &mut TestAppContext) {
+        let repository = hunk_batch_ui_fixture();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        assert_eq!(opened.files.len(), 1);
+        click(cx, "file-select-0");
+        assert_idle(&app, cx);
+        let commit = app_state(&app, cx, |app| app.history[0].clone());
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        for label in ["Open repository", "Refresh repository", "Create branch"] {
+            let node = accessibility_node(nodes, label);
+            assert_eq!(
+                node["aria"]["role"], "Button",
+                "{label} should expose a Button role"
+            );
+            let actions = node["aria"]["on_action"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} should have an on_action list"));
+            assert!(
+                actions.iter().any(|action| action == "Focus"),
+                "{label} should be focusable"
+            );
+            assert!(
+                actions.iter().any(|action| action == "Click"),
+                "{label} should expose Click"
+            );
+        }
+        assert_eq!(
+            accessibility_node(nodes, "Branches")["aria"]["role"],
+            "List"
+        );
+        let branch = accessibility_node(nodes, "Branch: main");
+        assert_eq!(branch["aria"]["role"], "ListItem");
+        assert_eq!(branch["aria"]["selected"], true);
+
+        assert_eq!(
+            accessibility_node(nodes, "Changed files")["aria"]["role"],
+            "List"
+        );
+        let file = accessibility_node(nodes, "File: notes.txt");
+        assert_eq!(file["aria"]["role"], "ListItem");
+        assert_eq!(file["aria"]["selected"], true);
+        assert_eq!(
+            accessibility_node(nodes, "Stage notes.txt")["aria"]["role"],
+            "Button"
+        );
+        assert_eq!(
+            accessibility_node(nodes, "Discard notes.txt")["aria"]["role"],
+            "Button"
+        );
+
+        let commit_label = format!("Commit {}: {}", short_oid(&commit.oid), commit.subject);
+        assert_eq!(
+            accessibility_node(nodes, &commit_label)["aria"]["role"],
+            "ListItem"
+        );
+        assert_eq!(
+            accessibility_node(nodes, &commit_label)["aria"]["selected"],
+            false
+        );
+
+        let unstaged = accessibility_node(nodes, "Unstaged diff");
+        assert_eq!(unstaged["aria"]["role"], "Tab");
+        assert_eq!(unstaged["aria"]["selected"], true);
+        let hunk = accessibility_node(nodes, "Select hunk 1");
+        assert_eq!(hunk["aria"]["role"], "CheckBox");
+        assert_eq!(hunk["aria"]["toggled"], "False");
+        assert_eq!(
+            accessibility_node(nodes, "Stage hunk 1")["aria"]["role"],
+            "Button"
+        );
+
+        let amend = accessibility_node(nodes, "Amend last commit");
+        assert_eq!(amend["aria"]["role"], "CheckBox");
+        assert_eq!(amend["aria"]["toggled"], "False");
+        let commit_button = accessibility_node(nodes, "Commit staged changes");
+        assert_eq!(commit_button["aria"]["role"], "Button");
+        let disabled = commit_button["aria"]["description"]
+            .as_str()
+            .expect("disabled commit should explain why");
+        assert!(
+            disabled.contains("Disabled"),
+            "unexpected disabled description: {disabled}"
+        );
+
+        // A visually disabled control may be focused, but neither activation
+        // key may run its command.
+        let log_before = repository.git(&["log", "--format=%H"]);
+        tab_until(cx, "Commit staged changes");
+        activate_with_key(cx, "enter");
+        activate_with_key(cx, "space");
+        assert_eq!(repository.git(&["log", "--format=%H"]), log_before);
+        assert!(app_state(&app, cx, |app| app.error.is_none()));
+        assert_eq!(
+            repository.git(&["status", "--porcelain=v1", "--", "notes.txt"]),
+            "M notes.txt"
+        );
+
+        // Hunk selection is a CheckBox toggle reachable and switchable by
+        // keyboard, and its toggled state is reflected in the a11y tree.
+        tab_until(cx, "Select hunk 1");
+        activate_with_key(cx, "space");
+        assert_eq!(
+            app_state(&app, cx, |app| app
+                .selected_hunks
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()),
+            vec![0]
+        );
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, "Select hunk 1")["aria"]["toggled"],
+            "True"
+        );
+        assert_eq!(
+            accessibility_node(nodes, "Stage selected hunks (1)")["aria"]["role"],
+            "Button"
+        );
+    }
+
+    #[test]
+    fn saved_repository_preference_survives_restart_and_startup_path_precedence() {
+        let db_dir = tempfile::tempdir().expect("registry tempdir");
+        let db_path = db_dir.path().join("registry.sqlite3");
+        let repo_a = db_dir.path().join("repo-a");
+        let repo_b = db_dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).expect("create repo-a");
+        fs::create_dir_all(&repo_b).expect("create repo-b");
+
+        let mut registry = Registry::open(&db_path).expect("create registry");
+        let first = registry.add_repository(&repo_a).expect("register repo-a");
+        registry.add_repository(&repo_b).expect("register repo-b");
+        registry
+            .set_preference(REGISTRY_LAST_REPOSITORY_KEY, &first.id.to_string())
+            .expect("save last repository");
+        assert_eq!(
+            saved_repository_path(&registry).expect("read saved repository"),
+            Some(repo_a.clone())
+        );
+        drop(registry);
+
+        let mut reopened = Registry::open(&db_path).expect("reopen registry");
+        assert_eq!(
+            saved_repository_path(&reopened).expect("read reopened repository"),
+            Some(repo_a.clone()),
+            "the saved preference must survive reopening the registry"
+        );
+
+        let (initial, auto_open) =
+            choose_initial_repository(None, Some(repo_a.clone()), Some(repo_b.clone()));
+        assert_eq!(initial, repo_a.to_string_lossy().into_owned());
+        assert!(
+            auto_open,
+            "a restored repository preference should open that repository"
+        );
+        let (initial, auto_open) = choose_initial_repository(
+            Some("typed-path".into()),
+            Some(repo_a.clone()),
+            Some(repo_b.clone()),
+        );
+        assert_eq!(initial, "typed-path");
+        assert!(auto_open, "an explicit startup path stays first");
+        let (initial, auto_open) = choose_initial_repository(None, None, Some(repo_b.clone()));
+        assert_eq!(initial, repo_b.to_string_lossy().into_owned());
+        assert!(!auto_open, "a bare working directory is only prefilled");
+
+        reopened
+            .set_preference(REGISTRY_LAST_REPOSITORY_KEY, "not-a-repository-id")
+            .expect("write invalid preference");
+        assert_eq!(
+            saved_repository_path(&reopened).expect("fallback read"),
+            Some(repo_b),
+            "an invalid preference falls back to the most recently active repository"
+        );
+    }
+
+    #[gpui::test]
+    async fn opening_repository_records_registry_and_restores_it_after_reopen_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let registry_dir = tempfile::tempdir().expect("registry tempdir");
+        let registry_path = registry_dir.path().join("registry.sqlite3");
+        let registry = Registry::open(&registry_path).expect("open registry");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        let view = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let (records, preference) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                registry.list_repositories().expect("list repositories"),
+                registry
+                    .get_preference(REGISTRY_LAST_REPOSITORY_KEY)
+                    .expect("read last repository preference"),
+            )
+        });
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].path, PathBuf::from(&view.root_path));
+        assert!(records[0].last_opened_at.is_some());
+        assert_eq!(preference, Some(records[0].id.to_string()));
+
+        let reopened = Registry::open(&registry_path).expect("reopen registry");
+        assert_eq!(
+            saved_repository_path(&reopened).expect("read saved repository"),
+            Some(PathBuf::from(&view.root_path)),
+            "a fresh registry handle must resolve the repository saved by the UI"
+        );
+    }
+
+    #[gpui::test]
+    async fn repository_opens_without_registry_and_reports_degraded_storage_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let (app, cx) = add_app_with_registry(cx, String::new(), None);
+        let path = repository.path().to_string_lossy().into_owned();
+        click(cx, "repository-path-input");
+        cx.simulate_input(&path);
+        cx.simulate_keystrokes("enter");
+        assert_idle(&app, cx);
+
+        let (view, error) = app_state(&app, cx, |app| (app.repository.clone(), app.error.clone()));
+        assert!(
+            view.is_some(),
+            "the repository must still open without a registry"
+        );
+        let error = error.expect("degraded storage must be visible");
+        assert_eq!(error.code, "registry_unavailable");
+        assert!(error.message.contains("saved repositories"));
+        assert!(app_state(&app, cx, |app| app.registry.is_none()));
+    }
+
+    #[gpui::test]
+    async fn registry_write_failure_is_reported_without_blocking_repository_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, cx) = add_app(cx);
+        app.update(cx, |app, cx| {
+            app.remember_opened_repository("relative/path");
+            cx.notify();
+        });
+        let (error, status) = app_state(&app, cx, |app| {
+            (app.error.clone(), app.status_message.clone())
+        });
+        let error = error.expect("a failed registry write must be reported");
+        assert_eq!(error.code, "registry_unavailable");
+        assert!(error.message.contains("could not be saved"));
+        assert!(status.contains("registry"));
+    }
+
+    #[gpui::test]
+    async fn recent_repository_list_opens_saved_repository_and_hands_focus_to_top_bar_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let path_label = repository.path().to_string_lossy().into_owned();
+        let open_label = format!("Open recent repository: {path_label}");
+        let remove_label = format!("Remove from recent repositories: {path_label}");
+
+        let mut registry = Registry::open_in_memory().expect("in-memory registry");
+        let record = registry
+            .add_repository(repository.path())
+            .expect("register repository");
+        registry
+            .set_repository_alias(record.id, Some("Work notes"))
+            .expect("set repository alias");
+        registry
+            .set_preference(REGISTRY_LAST_REPOSITORY_KEY, &record.id.to_string())
+            .expect("save last repository");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, &open_label)["aria"]["role"],
+            "Button"
+        );
+        assert_eq!(
+            accessibility_node(nodes, &remove_label)["aria"]["role"],
+            "Button"
+        );
+        assert_eq!(
+            app_state(&app, cx, |app| app.recent_repositories[0].alias.clone()),
+            Some("Work notes".into())
+        );
+
+        tab_until(cx, &open_label);
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+
+        let path_text = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        let (view, error, working) = app_state(&app, cx, |app| {
+            (app.repository.clone(), app.error.clone(), app.working)
+        });
+        assert!(error.is_none(), "recent repository open failed: {error:?}");
+        assert!(!working);
+        assert_eq!(
+            Path::new(&view.expect("recent repository should open").root_path),
+            repository.path(),
+            "the opened view should refer to the saved repository"
+        );
+        assert_eq!(path_text, path_label);
+        assert_focused_label(cx, "Open repository");
+
+        let (records, preference) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                registry.list_repositories().expect("list repositories"),
+                registry
+                    .get_preference(REGISTRY_LAST_REPOSITORY_KEY)
+                    .expect("read last repository preference"),
+            )
+        });
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, record.id);
+        assert!(records[0].last_opened_at.is_some());
+        assert_eq!(records[0].alias.as_deref(), Some("Work notes"));
+        assert_eq!(preference, Some(record.id.to_string()));
+    }
+
+    #[gpui::test]
+    async fn missing_recent_repository_is_removed_with_focus_recovery_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let valid_path_label = repository.path().to_string_lossy().into_owned();
+        let valid_open_label = format!("Open recent repository: {valid_path_label}");
+        let valid_remove_label = format!("Remove from recent repositories: {valid_path_label}");
+        let missing_dir = tempfile::tempdir().expect("temporary missing-path parent");
+        let missing_path = missing_dir.path().join("moved-repository");
+        let missing_path_label = missing_path.to_string_lossy().into_owned();
+        let missing_open_label = format!("Open recent repository: {missing_path_label}");
+        let missing_remove_label = format!("Remove from recent repositories: {missing_path_label}");
+
+        let mut registry = Registry::open_in_memory().expect("in-memory registry");
+        let valid = registry
+            .add_repository(repository.path())
+            .expect("register valid repository");
+        let missing = registry
+            .add_repository(&missing_path)
+            .expect("register missing repository");
+        registry
+            .set_preference(REGISTRY_LAST_REPOSITORY_KEY, &missing.id.to_string())
+            .expect("save missing repository as last opened");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        let description = {
+            let tree = accessibility_tree(cx);
+            let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+            let node = accessibility_node(nodes, &missing_open_label);
+            assert_eq!(node["aria"]["role"], "Button");
+            node["aria"]["description"]
+                .as_str()
+                .expect("missing recent repository should explain why it is unavailable")
+                .to_owned()
+        };
+        assert!(description.contains("missing or inaccessible"));
+
+        tab_until(cx, &missing_open_label);
+        activate_with_key(cx, "enter");
+        let (error, working, repository_open, status) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.working,
+                app.repository.is_some(),
+                app.status_message.clone(),
+            )
+        });
+        let error = error.expect("opening a missing recent repository must be reported");
+        assert_eq!(error.code, "recent_repository_unavailable");
+        assert!(error.message.contains(&missing_path_label));
+        assert!(!working);
+        assert!(!repository_open);
+        assert!(status.contains("unavailable"));
+        assert_eq!(
+            app_state(&app, cx, |app| app.recent_repositories.len()),
+            2,
+            "the missing entry stays listed until the user removes it"
+        );
+
+        tab_until(cx, &missing_remove_label);
+        activate_with_key(cx, "enter");
+        cx.run_until_parked();
+        let (remaining_ids, preference, error, status) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.recent_repositories
+                    .iter()
+                    .map(|record| record.id)
+                    .collect::<Vec<_>>(),
+                registry
+                    .get_preference(REGISTRY_LAST_REPOSITORY_KEY)
+                    .expect("read last repository preference"),
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert_eq!(remaining_ids, vec![valid.id]);
+        assert_eq!(
+            preference, None,
+            "removing the last-opened record must clear its stale preference"
+        );
+        assert!(error.is_none());
+        assert!(status.contains("Removed"));
+        assert_focused_label(cx, &valid_open_label);
+
+        tab_until(cx, &valid_remove_label);
+        activate_with_key(cx, "enter");
+        cx.run_until_parked();
+        let (records, error, status) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                registry.list_repositories().expect("list repositories"),
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert!(records.is_empty());
+        assert!(error.is_none());
+        assert!(status.contains("Removed"));
+        assert_focused_label(cx, "Open repository");
     }
 }

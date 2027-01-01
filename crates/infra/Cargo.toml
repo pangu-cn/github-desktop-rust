@@ -8,6 +8,7 @@ license.workspace = true
 async-trait.workspace = true
 ghd-application = { path = "../application" }
 ghd-domain = { path = "../domain" }
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

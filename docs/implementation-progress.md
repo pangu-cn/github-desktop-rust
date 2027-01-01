@@ -2,9 +2,11 @@
 
 > 对应计划：[实施推进计划](./implementation-roadmap.md)（Tauri 时期的长远景；当前桌面路线见 [ADR-0002](./adr/0002-gpui-native-desktop.md)）
 >
-> 最近更新：2026-12-31
+> 最近更新：2027-01-01
 >
 > 当前阶段：GPUI 原生桌面壳 + 本地写入（文件级、多 hunk 与逐行选择/批量 Stage/Unstage（含 Shift 范围选择、键盘 Up/Down/Shift+Up/Down/Ctrl+A 选择、Tab/Shift+Tab 焦点遍历与基础可访问性、no-final-newline 实时预警）、Commit/Amend/Discard；Branch Create/Switch/Delete；Merge/Rebase/Cherry-pick/Revert 启动、应用内交互式 rebase todo 编辑器（Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec + 重排）、Rebase `--empty=drop|keep|stop` 与暂停原因提示、reword/squash/fixup -c 暂停消息编辑、Cherry-pick 连续区间与 `--allow-empty`、Continue / Skip / Quit / Abort；冲突 stage / combined diff 查看、应用内冲突编辑、Take ours/theirs 与标记提示）
+
+> 本轮增补（2027-01-01）：已完成文本编辑器基础交互（选区、双击/三击、复制/剪切、撤销/重做、鼠标定位、按行 Home/End、Ctrl/Cmd+Home/End、光标自动滚入视口）、全应用可点击控件的 Tab/Enter/Space 与可访问性语义，以及 SQLite 仓库注册表/偏好持久化层（已接入桌面启动、打开仓库流程与欢迎页最近仓库列表）。
 
 ## 已完成
 
@@ -33,7 +35,10 @@
   - 全局错误横幅、状态栏、编辑中/写失败的刷新流程
 - 已删除 Tauri 壳、`src-tauri`、HTML/CSS/JS 页面、`package.json`、`package-lock.json`、`node_modules`、Tauri CLI 配置与 `tauri`/`tauri-build` 依赖
 - 已删除仅服务 WebView 的 `ts-rs` 依赖、生成测试和 `crates/contracts/bindings`；CI 不再安装 npm 包或运行 Tauri 构建
-- 文本输入采用从 GPUI 0.3 示例适配的 `Editor`：焦点、光标闪烁、插入/删除、Home/End/方向键、Unicode 字素边界、剪贴板粘贴、平台 `EntityInputHandler`/IME 桥；路径框与分支名框单行，提交信息框与冲突编辑器多行
+- 文本输入采用从 GPUI 0.3 示例适配的 `Editor`：焦点、光标闪烁、插入/删除、双击按 Unicode 词边界选词、三击选整行（含行终止符）、按行 Home/End、Ctrl/Cmd+Home/End 文档首尾、Up/Down 保留首选列、Unicode 字素边界、选区绘制、Shift+方向键/点击范围选择、鼠标点击与拖动定位、复制/剪切/选区感知粘贴、撤销/重做（每编辑器 256 步）、平台 `EntityInputHandler`/IME 桥、IME marked range 在受影响行上以 TextRun 分段下划线显示、多行编辑器随光标行最小滚动以保持可见（冲突编辑器、提交信息、rebase 消息）；路径框与分支名框单行（粘贴换行压成空格），其余多行。外部程序更新内容时清空历史，避免撤销恢复过期文本
+- 工作区键盘与可访问性：48 个非 diff 可点击控件（主操作按钮、文件/分支/历史行及内联确认、toggle/radio/tab 等）接入惰性、稳定的 FocusHandle 与 Tab 顺序；GPUI 对聚焦且带点击监听的元素原生将 Enter/Space 映射到同一 on_click 路径，沿用既有禁用守卫。语义包括 Button/ListItem/Tab/CheckBox/RadioButton、列表容器 label、aria_selected 与 aria_toggled，文本输入与 diff 的既有标签保持。GPUI 0.3 不提供 aria_disabled setter，禁用控件仍可聚焦但激活不生效，并以 aria_description 说明。欢迎页最近仓库每行的 Open/Remove 也接入稳定 FocusHandle、Button role/label 与 Tab/Enter/Space；移除后焦点交给下一行或常驻 Open，打开后交给常驻 Open。另注册窗口级 on_focus_lost：聚焦控件因卸载消失时，有仓库回 Refresh repository，无仓库回 Open repository，避免焦点停在已移除控件或必须重新 Tab；Discard 取消/确认的卸载路径有 GPUI 测试
+- SQLite 持久化层：`ghd_infra::registry::Registry` 支持 `Registry::open`/`open_in_memory`、事务化 `PRAGMA user_version` 迁移、仓库添加/查询/别名/最近打开排序/删除、偏好读写与原子批量写、在线备份；保留原始 Unicode 路径拼写，Windows 去重不区分大小写与分隔符，拒绝相对/非 Unicode 路径。凭据、token 和私钥不在 schema/API 内；未改变 RepositoryService 的 expected_revision 语义
+- SQLite registry 已接入桌面（2027-01-01）：启动在应用数据目录打开/迁移 `registry.sqlite3`；显式命令行路径优先，否则从 `ui.last_repository` 找到仍存在的最近仓库并自动打开（偏好缺失/无效回退最活跃记录，路径不存在则退回当前目录且不自动打开）。成功打开后 `add_or_get_repository`→`touch_repository`→写入 `ui.last_repository`；DB 打开/写入失败不阻断仓库打开，显示 `registry_unavailable` 与恢复提示。默认位置：Windows `%LOCALAPPDATA%\Desktop Rust\registry.sqlite3`；macOS `~/Library/Application Support/Desktop Rust/registry.sqlite3`；其他平台 `$XDG_DATA_HOME` 或 `~/.local/share`。不改变 RepositoryService.`expected_revision`。欢迎页显示最近仓库列表（别名优先、否则文件夹名，附完整路径）：可打开有效仓库、显示缺失目录并允许移除；移除当前 `ui.last_repository` 指向的记录时清理偏好。打开或移除后焦点交给仍存在的下一行 Open 或常驻顶栏 Open；别名编辑、备份/恢复界面尚未接入
 - GPUI 交互测试：使用 `test-support`、`VisualTestContext` 与真实临时 Git 仓库在无窗口测试环境驱动实际 GPUI 元素（点击、键盘、剪贴板）；关键控件带 debug selector
 - 领域模型与 camelCase serde 契约（纯 Rust，供应用边界和测试使用）
 - 只读：仓库发现、status、本地/远程 refs、历史、staged/unstaged 单文件 diff
@@ -66,7 +71,9 @@
 
 - `cargo fmt --all -- --check`：通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过
-- `cargo test --workspace`：**164 个测试通过**（桌面 crate 52 个，其中 47 个 GPUI 交互测试；contracts 单元 4 个、infra 单元 23 个、真实仓库集成 75 个）
+- `cargo test --workspace`：**222 个测试通过**（桌面 crate 87 个，其中 64 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 30 个、真实仓库集成 75 个、SQLite 集成 15 个、doc test 1 个）
+- 本轮新增 58 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 15 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个
+- CI 状态（2027-01-01 核查）：GitHub 最近三次 Rust workspace runs 都失败，但全部发生在 Checkout；仓库使用 SHA-256 对象格式，`actions/checkout@v4` 会先初始化 SHA-1 仓库，报 `couldn't find remote ref`，macOS 还因 runner 容量被取消。测试没有运行；workflow 已升级到 `actions/checkout@v7.0.1`（SHA-256 checkout 自 v6.0.3 起支持），待下一次推送后以实际结果为准
   - 含真实仓库的 stage/commit/amend
   - 真实仓库单 hunk 暂存：两个分隔 hunk 的文件中先 `stage_hunk(0)` → index 只含第一处改动、工作树仍含两处（`MM`）；旧 fingerprint 被 `invalid_input` 拒绝且 index 不变；重新读取后 stage 剩余 hunk → 两项都 staged 且 unstaged diff 为空；读取 staged diff 后 `unstage_hunk(0)` → 只剩第二处 staged（`MM`）；再 unstage 剩余 hunk → 回到纯 unstaged、工作树始终不变；每一步核对 index/worktree/diff/status
   - 真实仓库多 hunk 批量：30 行文件改第 2/15/28 行形成 3 个 hunk；`stage_hunks(&[0, 99])` 因混合有效/越界索引被 `invalid_input` 拒绝且 index 不写；`stage_hunks(&[2, 0, 2])` 去重排序后只把第 1、3 个 hunk 写入 index（第 2 个仍在 unstaged，状态 `MM`）；旧 fingerprint 再提交被 `invalid_input` 拒绝；stage 剩余 hunk 后全部 staged，读 staged diff 后 `unstage_hunks(&[2, 0])` 只反向应用第 1、3 个 hunk（只留第 2 个 staged，状态 `MM`）；再 unstage 剩余 hunk 回到纯 unstaged，全程工作树字节不变；空索引切片批量请求被 `invalid_input` 拒绝且 index 不变
@@ -121,6 +128,7 @@
   - GPUI 交互逐行 no-newline 预警：真实无结尾换行文件的 unstaged diff 中只选新增侧时出现 `diff-no-newline-boundary-warning`，点击 **Stage selected lines** 得到本地 `invalid_input`，index/worktree 不变；加入配对删除后警告消失并成功 stage，自动切到 staged diff。staged 侧只选删除再次出现警告且本地拒绝 unstage；加入配对新增后成功 unstage，自动切回 unstaged，index 干净且 worktree 字节不变
   - GPUI 交互逐行键盘：60 行全部改写的溢出 diff（120 条可选增删行）；先模拟滚轮下滚确认 `diff_scroll_handle.offset().y<0` 并滚回顶部，验证 tracked handle 后鼠标滚轮仍可用。点击首行后 Down/Up 单行移动并在首行 clamp、无锚点清除后 Down 选中首行；Shift+Down 选中前 3 条、Shift+Up 收缩回前 2 条，Shift 扩展期间 anchor 固定，普通方向键把 anchor/focus 移到新行。Ctrl+A 选中 120 条全部增删行、清空 hunk 选择、anchor 为首条、focus 为末条，末行自动滚入视口且 offset<0；Shift+Up 去掉末行后再 Shift+Down 恢复全部。随后在 Shift 点击目标为 active endpoint 后，Shift+Up/Down 从固定 anchor 继续收缩/扩展。结束时检查 `git diff --cached` 为空、status 仍为仅 unstaged，键盘选择未修改 index
   - GPUI 交互 Tab 焦点遍历：在已选文件的三 hunk 正常视图中，从路径输入按 Tab 依次聚焦分支名、diff、提交信息并回绕路径；Shift+Tab 依次回到提交信息、diff、分支名、路径。每一步用 `gpui_focus` 的 a11y label 校验实际焦点，并在分支名/提交信息/路径输入字符验证输入落到正确控件；Tab 后立即按 Down 证明 diff 焦点可直接使用键盘选择（`diff_keyboard_focus` 为真）
+  - GPUI 焦点恢复：从键盘打开 Discard 确认栏，分别执行 Cancel 与 Confirm；确认栏按钮卸载后，焦点恢复为常驻的 Refresh repository，且取消不写文件、确认仅丢弃目标文件的 unstaged 改动
   - GPUI 可访问性树：模拟读屏器激活后读取 `debug_a11y_tree_json`：路径/分支/提交信息分别是 `TextInput`/`TextInput`/`MultilineTextInput` 且带 label，diff 为带 `Diff for notes.txt` label、键盘说明与选择数描述的 `Group`；6 条变更行均为带 `Added line: line 2 changed` / `Removed line: …` label 的 `CheckBox`，初始 toggled=False；点击新增行后该节点 toggled=True、成为 `active_descendant_focus`，真实 `gpui_focus` 指向 diff Group，描述更新为 `Selected changed lines: 1.`。尚未用真实读屏器验证
   - GPUI 交互：分支选择切换历史、staged/unstaged diff 切换
   - GPUI 交互：文本框退格删除、Ctrl+V 粘贴路径后 Enter 打开
@@ -159,14 +167,18 @@
   - GPUI 交互：历史行可选择提交并显示 Cherry-pick / Revert；确认 Cherry-pick 后当前分支出现新提交且源分支不变；确认 Revert 后产生 Revert 提交
 - `cargo build -p ghd-desktop`：通过，产物为 `target/debug/ghd-desktop.exe`
 - 启动 smoke：带真实仓库路径参数启动，窗口自动打开该仓库；进程存活、`Responding=true`、窗口标题为 `Desktop Rust`，stderr 为空
-- GPUI 交互测试通过；测试使用模拟平台与真实 Git 仓库，没有启动系统窗口，也不依赖 CUA。尚未做真实桌面进程的鼠标/键盘自动化或人工 IME 验证
+- GPUI 交互测试通过；测试使用模拟平台与真实 Git 仓库，没有启动系统窗口，也不依赖 CUA。真实窗口 UIA 验证见下；真实中文 IME、实体读屏器、完整鼠标拖选/剪贴板人工验证仍未完成
 - CUA 真实窗口验证尝试（2026-12-31）：授权通过后启动 `target/debug/ghd-desktop.exe`，确认 `Desktop Rust` 主窗口出现，可最大化/还原/缩放，权限正常且未锁定；但 `window.getScreenshot()` 在窗口稳定、位于屏内并最小化附带控制台后仍持续返回 `WINDOW_CHANGED`，当时 UIA 仅暴露系统标题栏。后续为本轮接入 role/label 后，新构建真实 UIA 树出现 `Edit "Repository path"`（label 生效）；尝试通过该 UIA 控件填临时仓库路径并回车、以及将该自有窗口切前台重试，仓库仍未打开、树未出现 diff 节点，故真实窗口的 diff Group/CheckBox/Tab 与屏幕阅读器流程仍未验证。已清理临时仓库与进程
+
+- CUA 真实窗口验证（2027-01-01）：启动集成后的 `target/debug/ghd-desktop.exe` 并打开当前仓库。`window.getScreenshot()` 仍返回 `WINDOW_CHANGED`；Windows UIA 树可见 `Repository path` 输入框、Open/Refresh 等按钮、Branches/Changed files/History 列表及 ListItem/Branch:/File:/Commit: 标签、role/selected 状态。通过 UIA Invoke `Open repository` 真实打开仓库；窗口定向 Tab 把焦点从 Open 移到 Refresh；`SelectionItem.Select` 选择 `agent/a11y-keyboard` 分支后历史随之切换，选择文件后出现 `Group "Diff for docs/implementation-progress.md"`。该验证只做只读选择；实际屏幕阅读器播报、中文 IME、鼠标拖选和其余键的完整实际窗口验证仍未完成
+
+- CUA SQLite 接入与重启恢复验证（2027-01-01）：全新 `%LOCALAPPDATA%\Desktop Rust` 不存在时启动构建，UIA Invoke `Open` 后新 DB 为 schema v1，登记当前仓库并写入 `ui.last_repository=1` 与 `last_opened_at`；关闭后重开，未再次点击 Open 就出现 `Branches`/`Changed files`，证明真实进程从 SQLite 偏好自动恢复最近仓库。随后关闭应用并删除本次创建的测试数据目录；截图仍 `WINDOW_CHANGED`。
 
 ## 已知边界（当前切片内接受，必须登记）
 
-- **文本编辑器范围有限：** 文本编辑器暂无文本选区、Shift+方向键选择、复制/剪切、撤销/重做和鼠标定位光标；Home/End 为整段文本首尾，不是当前行首尾。上述限制同样适用于冲突编辑器；diff 逐行选择已支持键盘范围、Tab 遍历、聚焦边框与基础 a11y 标注（见上）。退格与粘贴已有 GPUI 交互测试；真实中文 IME 组合输入尚未验证；真实读屏器与实际窗口焦点遍历仍未验证。
+- **文本编辑器已有基础交互，但仍有边界：** 支持选区及 Shift+方向键/Shift+点击扩展收缩、鼠标点击和按住拖动定位（离开编辑器边界即停止）、双击按 Unicode 词边界选词（不做语言词典分词）、三击选整行（含行终止符）、按行 Home/End、Ctrl/Cmd+Home/End 文档首尾、Up/Down 保留首选列、Ctrl/Cmd+A、复制/剪切/选区感知粘贴、撤销/重做（每编辑器最多 256 步；外部更新清空历史），上述编辑器行为同样适用于冲突编辑器和 rebase 消息。路径/分支名单行，CRLF/CR 粘贴会归一化，单行换行压为空格。多行编辑器通过 ScrollHandle 让光标行保持可见（含输入新行后的跟随）；IME 组合范围会在受影响行上拆分成多个 TextRun，仅 marked range 带下划线。IME 组合范围/下划线仅经 headless GPUI 验证，真实中文 IME/实际读屏器仍未验证。
 - **原生壳尚不是发布产品：** 没有原生菜单、快捷键导航、单实例、拖放、文件对话框、图标/安装器、代码签名、自动更新；目前只有普通窗口和 CLI 参数打开仓库。
-- 暂存支持文件级、hunk 级与逐行级（可勾选多个 hunk 或增删行一次 Stage/Unstage；hunk/行都按顺序去重后作为单个补丁应用）。hunk 按钮和行复选框只对 `Modified` 文本文件显示并由服务强制校验；不支持 Added/Deleted/Renamed/Copied/TypeChanged、untracked、conflicted、binary 的部分暂存。**Stage**（整文件）仍用当前工作树内容替换该文件索引，可能丢弃同文件已有 partial staged 选择；**Unstage**（整文件）清除该文件全部 staged 条目并保留工作树。**Stage hunk / Stage selected hunks** 只向前应用所选 hunk；**Unstage hunk / Unstage selected hunks** 只反向应用所选 hunk；**Stage selected lines** 只把选中的新增/删除行加入 index（未选删除转上下文、未选新增剔除），**Unstage selected lines** 只从 index 撤回选中的增删行并保留其他 staged 改动。hunk 与行选择互斥；普通点击切换行并设 anchor，Shift 点击从 anchor 到目标行选择正向/反向的连续范围并替换当前行选择，可跨 hunk。切换文件/diff 侧、Refresh、写后、Clear 或选 hunk 会清空选择、anchor 与键盘活动端点；无 anchor 时 Shift 点击等同普通点击。diff 滚动区通过点击获得键盘焦点；聚焦时 Up/Down 在可选增删行间移动并单选（首尾 clamp；无 anchor 时 Down 选首条、Up 选末条），Shift+Up/Down 从 anchor 扩展/收缩连续范围（anchor 不变），Ctrl/Cmd+A 选中当前 diff side 的全部增删行并清空 hunk 选择；目标行经 ScrollHandle 自动滚入视口，按键只在 `DiffLineSelection` 上下文生效，文本输入聚焦时不触发 diff 选择。Tab/Shift+Tab 已按渲染顺序在路径、分支名、diff、提交信息之间往返（GPUI 测试），diff 聚焦时边框变为 `ACCENT`；冲突/消息/Exec 输入也设为 tab stop 并带 role/label，但未被独立 Tab 流程测试。真实屏幕阅读器测试、其他按钮/文件/分支/历史行的键盘激活与可访问性仍未完成。逐行选择仍受无结尾换行边界限制：若所选子集必须改写未选中的 no-final-newline 行才能应用，UI 会即时显示警告并以本地 `invalid_input` 阻止请求，服务端用同一共享判定拒绝（选择配对改动或整个 hunk 可成功）。尚未支持在新路径/重命名/删除文件上的部分暂存；指纹不匹配会拒绝并刷新，不用旧显示选择新内容。
+- 暂存支持文件级、hunk 级与逐行级（可勾选多个 hunk 或增删行一次 Stage/Unstage；hunk/行都按顺序去重后作为单个补丁应用）。hunk 按钮和行复选框只对 `Modified` 文本文件显示并由服务强制校验；不支持 Added/Deleted/Renamed/Copied/TypeChanged、untracked、conflicted、binary 的部分暂存。**Stage**（整文件）仍用当前工作树内容替换该文件索引，可能丢弃同文件已有 partial staged 选择；**Unstage**（整文件）清除该文件全部 staged 条目并保留工作树。**Stage hunk / Stage selected hunks** 只向前应用所选 hunk；**Unstage hunk / Unstage selected hunks** 只反向应用所选 hunk；**Stage selected lines** 只把选中的新增/删除行加入 index（未选删除转上下文、未选新增剔除），**Unstage selected lines** 只从 index 撤回选中的增删行并保留其他 staged 改动。hunk 与行选择互斥；普通点击切换行并设 anchor，Shift 点击从 anchor 到目标行选择正向/反向的连续范围并替换当前行选择，可跨 hunk。切换文件/diff 侧、Refresh、写后、Clear 或选 hunk 会清空选择、anchor 与键盘活动端点；无 anchor 时 Shift 点击等同普通点击。diff 滚动区通过点击获得键盘焦点；聚焦时 Up/Down 在可选增删行间移动并单选（首尾 clamp；无 anchor 时 Down 选首条、Up 选末条），Shift+Up/Down 从 anchor 扩展/收缩连续范围（anchor 不变），Ctrl/Cmd+A 选中当前 diff side 的全部增删行并清空 hunk 选择；目标行经 ScrollHandle 自动滚入视口，按键只在 `DiffLineSelection` 上下文生效，文本输入聚焦时不触发 diff 选择。Tab/Shift+Tab 现在按渲染顺序遍历当前可操作控件（主操作按钮、分支/文件/历史行及内联操作、模式选择、diff 与 hunk 控件、提交信息等）；所有非 diff 可点击控件通过稳定 FocusHandle、role/label/state 与 Enter/Space 激活接入了同一 on_click 路径，文本输入与 diff 的既有 a11y 标签保持。diff 的行复选框仍故意不作为 Tab stop，而由 diff 的 Up/Down/Shift/Ctrl+A 键盘选择操作；hunk 的 Select/Stage 是 Tab stop。GPUI 0.3 没有 `aria_disabled` setter，禁用控件仍可聚焦但不执行动作，仅以 `aria_description` 说明；窗口级 on_focus_lost 监听在聚焦控件因卸载消失时把焦点恢复到常驻顶栏动作（仓库打开时 Refresh repository，否则 Open repository），最近仓库列表仍优先交给下一行 Open。Discard 取消/确认的卸载路径已由 GPUI 测试验证，其余控件共用同一监听。真实读屏器播报仍未验证。逐行选择仍受无结尾换行边界限制：若所选子集必须改写未选中的 no-final-newline 行才能应用，UI 会即时显示警告并以本地 `invalid_input` 阻止请求，服务端用同一共享判定拒绝（选择配对改动或整个 hunk 可成功）。尚未支持在新路径/重命名/删除文件上的部分暂存；指纹不匹配会拒绝并刷新，不用旧显示选择新内容。
 - Discard 仅处理文件级 unstaged 改动；不提供 staged-only 丢弃、rename/copy、冲突文件的 Discard。未跟踪文件是永久删除，没有回收站保证；Conflicted/rename 的入口被隐藏且服务层会拒绝，不能靠 UI 绕过。
 - 分支写入仅本地：新建始终基于当前 HEAD 且要求已有首个提交；仅安全删除，不支持 branch rename、强制删除、从任意提交/tag 新建、远端跟踪分支检出。Checkout 是否携带未提交改动由 Git 决定，冲突时作为 Git 错误返回并刷新，不自动重试。
 - 操作启动支持普通本地 Merge、把当前分支 Rebase 到另一个本地分支（可选 Rebase 面板的 `--empty=drop|keep|stop`，并附带 `--reapply-cherry-picks`）、应用内交互式 rebase todo 编辑器（Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec + 重排，最多 50 条线性非 merge 提交）、对单个非 Merge 提交或加载历史内最多 50 个连续非 Merge first-parent 提交做 Cherry-pick，以及对单个非 Merge 提交做 Revert；仍支持对已在应用外暂停的同类操作 Continue/Abort，以及暂停状态下的 Skip（Rebase 的 edit/reword/squash/fixup -c/exec failure/break 暂停除外；仅 Rebase/Cherry-pick/Revert）与 Quit（四类操作）。不支持 `--no-commit`、任意 OID 列表、跨 Merge 或带缺口的 Cherry-pick、多提交 Revert 区间、Rebase 到任意提交/tag、选择 Merge 提交的 mainline parent、Git 配置驱动的 autostash/autosquash、单独暴露的 `--keep-redundant-commits`、todo 中的 label/reset 指令、首提交前的 standalone break 或 merge/超过 50 条的 plan；编辑非冲突文件仍需 Git CLI/外部编辑器（包括 edit 暂停），但 edit/reword/squash/fixup -c/exec failure/break 暂停可识别并 Continue/Abort。todo 的 **Break** 是 `pick <oid>` 后紧跟独立 `break`：重放所选提交后暂停，Continue 继续下一条；末条 Break 在 Continue 时完成分支。todo 的 **Exec** 是 `pick <oid>` 后紧跟独立 `exec <command>`：命令必须非空单行、只允许出现在 Exec 指令上，并在用户 Start 时经 Git 的 shell 以用户权限执行（不沙箱、不采集输出）；失败暂停见 ExecFailed，Continue 从下一条继续且不重跑命令，Skip 隐藏。reword 暂停的消息可在横幅编辑，**Apply message & continue** 使用 `--amend --only` 保留 tree/author，且不改动已 staged 内容；squash 暂停使用 **SQUASH MESSAGE** 编辑器，**Apply message & continue** 使用 `git commit --amend --cleanup=strip --file -`（不带 `--only`）把 staged 的 squash 结果并入 HEAD、保留第一提交作者并清理 `#` 注释；连续 squash 由 Git 分组为一次消息编辑；Fixup -c 暂停使用 **FIXUP MESSAGE** 编辑器，**Apply message & continue** 用同一 `git commit --amend --cleanup=strip --file -` 把 staged 的 fixup 结果并入 HEAD、保留上一提交作者，并以 Git 预填的当前 fixup 提交消息为基础编辑（上一提交消息默认作为 `#` 注释清理）。`--allow-empty` 只作为 Cherry-pick 启动选项，且只保留本来为空的提交，不强制解决后变空的提交；Rebase 冲突解决后 index 等于 HEAD 的提交由 EmptyCommit 暂停处理（Continue/Skip 丢弃，Keep 显式保留）。
@@ -175,7 +187,7 @@
 - 操作期间分支写入、新操作启动、普通 Commit 被拒绝；Stage/Unstage 仍可用（用于解决冲突），Mark resolved 只暂存。Continue/Abort/Skip/Quit 以当前 Git 状态为准；`continue_merge`/`abort_merge` 仍只允许 Merge，通用 `continue_operation`/`abort_operation`/`skip_operation`/`quit_operation` 按实际状态分派。Skip 仅适用于 Rebase/Cherry-pick/Revert 并可能丢弃冲突编辑；Rebase 的 edit/reword/squash/fixup -c/exec failure/break 暂停会隐藏并由服务拒绝 Skip（Git 的 `--skip` 在此不会丢弃当前提交，应该用 Continue 或 Abort）。Quit 清除 Git 操作状态但保留 index/worktree（可能仍有冲突），Rebase Quit 后 HEAD 保持 detached 且不恢复原分支，应用随后不再提供 Continue/Abort，需要 Git CLI 恢复或完成。Rebase 不启用 autostash；Git 因本地改动拒绝启动时作为普通 Git 错误返回和刷新，不自动重试。`--empty=stop` 的 empty-commit 暂停以 Git 非零退出返回；普通 Rebase onto 将它作为错误显示并刷新到干净暂停，应用内 interactive todo plan 则直接发布为 paused 视图；只有该暂停（或解决后 index 等于 HEAD 的暂停）可调用 `keep_empty_rebase_commit`，它不复用普通 Commit 路径。Reword 暂停的 **Apply message & continue** 独立走 `reword_paused_commit`（trim 后非空、仅 Reword、无冲突；成功后继续，失败刷新），不调用普通 Commit，也不把 staged 内容并入 reword 提交。Squash 暂停的 **Apply message & continue** 独立走 `squash_paused_commit`（trim 后非空、仅 Squash、无冲突；完成后提交 staged squash 结果并继续，失败刷新），不调用普通 Commit。Fixup -c 暂停的 **Apply message & continue** 独立走 `fixup_message_paused_commit`（trim 后非空、仅 FixupMessage、无冲突；完成后提交 staged fixup -c 结果并继续，失败刷新），不调用普通 Commit。todo 剩余含 reword、squash 或 `fixup -c` 时 Continue/Skip/Keep 会以 `GIT_EDITOR=false` 再次暂停在 Reword、Squash 或 FixupMessage；`finish_rebase_continuation` 将这一预期暂停作为正常视图。
 - 提交前会拒绝冲突/空消息/无暂存；提交后的 hooks 失败作为 Git 错误返回，没有专门的 hook UI 或恢复流程。
 - 提交身份沿用 Git 配置，尚未接入账号管理的提交身份/co-author 编辑与凭据认证。
-- 仓库注册表只在内存；SQLite 持久化、迁移和窗口重启恢复属于 M2。
+- **SQLite registry 的欢迎页最近仓库列表已接入，但别名编辑与备份界面尚缺：** 启动打开应用数据目录的 registry，成功打开登记/touch 并写 id 偏好；命令行路径优先，否则自动打开仍存在的最近仓库，偏好缺失/无效回退最活跃记录，路径不存在则退回当前目录且不自动打开。欢迎页按最近活跃顺序显示已保存仓库（别名优先、否则文件夹名，附完整路径），有效目录可直接打开；缺失/不可访问目录标为 Folder not found、拒绝打开并保留条目，可显式 Remove；移除当前 `ui.last_repository` 指向的记录会清理偏好，打开/移除后焦点交给仍存在的控件。注册表读取/打开/写入失败均显示 `registry_unavailable` 且不阻断直接打开仓库；别名编辑、备份/恢复界面、跨窗口并发与升级演练尚未完成。`expected_revision` 未改，凭据/私钥不入库。
 - 仓库根路径暂按 UTF-8 解析；展示路径为 lossy 字符串，核心 `GitPath` 已保留字节。
 - 未跟踪文件没有 diff 预览；文本冲突文件展示 stage 内容、combined diff 与标记提示，可在 CONFLICT EDITOR 内编辑，并可用现有 ours/theirs stage 执行 Take side；二进制/非 UTF-8 工作树仅可查看 stage 和 combined diff（如可用），不可在应用内编辑。
 - 未实现 submodule 状态细分、ignored 选项、远程同步和 GitHub 产品面。
@@ -184,9 +196,26 @@
 
 ## 下一步（按顺序）
 
-1. 做真实可见桌面验证（2026-12-31 CUA 尝试被 `WINDOW_CHANGED` 截图阻塞，详见验证证据）：人工运行并验证真实中文 IME、窗口焦点与剪贴板，以及真实窗口中的 Shift 范围选择和 no-newline 警告；GPUI 交互测试已覆盖焦点切换、CRLF 多行粘贴与范围选择，但仍只用模拟平台。
-2. 核对 Windows/macOS CI 的 `gpui/test-support` 测试结果：`.github/workflows/rust.yml` 已配置两个平台的 fmt/clippy/test/build；本机 Windows 通过，macOS 结果需以 CI run 为准。
-3. 完善编辑器交互（选区/复制剪切/撤销、按行 Home/End、鼠标定位光标）与可访问性，再考虑系统的原生菜单/文件对话框。
-4. 继续操作体验：在现有文件级/多 hunk/逐行批量暂存、冲突编辑、操作启动、应用内 rebase todo 编辑器、Rebase 暂停边界与 `--empty` 模式、reword/squash 消息编辑、Cherry-pick 区间和 Take ours/theirs 等基础上，评估 todo 编辑器的更多指令（label/reset）、把键盘激活（Enter/Space）与 role/label 扩展到所有按钮/文件/分支/历史行并做真实屏幕阅读器验证，以及 hooks 拒绝、并发请求；Discard 的下一步仍是更深恢复语义（回收站、staged-only/rename），而不是扩大其自动重试。
-5. 把 SQLite 仓库注册表和偏好接上，替换内存记录，同时保持 `expected_revision` 语义。
-6. 之后进入身份/同步、PR/issue/check 和发布能力；不要在真实桌面验证缺口未解决前扩大写入功能面。
+1. 完成真实桌面验证：2027-01-01 的 UIA 只读验证已确认文本输入、主按钮、分支/文件/历史列表项与 diff group，Tab 和 SelectionItem.Select 可用，SQLite 最近仓库自动恢复也已在真实重启中验证。仍需人工验证真实中文 IME 组合输入、实体屏幕阅读器的播报、剪贴板与鼠标拖选；`window.getScreenshot()` 仍返回 `WINDOW_CHANGED`，不能以 GPUI 模拟测试或 UIA 树替代。
+2. 核对修复后的 Windows/macOS CI：此前三次 Rust workspace runs 全部在 Checkout 失败（SHA-256 仓库遇到 actions/checkout@v4；macOS 还受 runner 容量取消），测试没有运行；workflow 已升级 actions/checkout@v7.0.1，需下一次 push 后以实际结果为准。
+3. 本地体验与可访问性打磨：视产品需要把 registry 的别名和备份/恢复 API 接到 UI；补 disabled 语义；继续做真实读屏器验证。
+4. 原生壳：优先原生菜单/文件对话框/单实例入口，之后再进入发布打包、签名与更新能力。
+5. 继续操作体验：评估 todo 编辑器 label/reset、hooks 拒绝与并发请求；Discard 的下一步保持为回收站和 staged-only/rename 等恢复语义，不扩大自动重试。
+6. 之后进入远程同步、GitHub 产品面和发布能力；认证与提交签名按下一节的边界推进。不要在真实桌面验证缺口未解决前扩大写入功能面。
+
+## 认证与提交签名计划（尚未实施）
+
+截至 2027-01-01，应用仍只有本地 Git 操作；没有远程同步/推送，也没有 OAuth、Git credential/askpass、SSH 认证或提交签名实现。以下是后续切片的计划，不是已完成能力或当前正在进行的任务。
+
+**需要分开处理的两个维度：**
+
+- **推送认证**决定账户是否有权写远程仓库。HTTPS 使用 GitHub 授权得到的 token 作为 Git 凭据；SSH 使用本机私钥与 GitHub 账号登记的公钥完成握手。两者只授权推送，不会给本地创建的提交附加签名。
+- **提交签名**决定本地提交能否被 GitHub 标为 `Verified`。它使用本机 GPG 或 SSH 私钥签名，并把对应公钥登记到 GitHub 账号；它不授予仓库写权限。界面和文档必须分别表达“已登录/可推送”与“提交签名已启用”。
+
+**计划路线与暂缓项：**
+
+1. **系统浏览器授权（HTTPS）：暂缓。** 应用注册尚未就绪（GitHub App 尚未注册），因此暂不实现或展示不可用的授权入口，也不使用其他应用的 client ID，或把 OAuth client secret 内嵌到桌面程序。恢复时默认由系统浏览器完成 GitHub 授权，优先采用 GitHub App 的细粒度权限和短期令牌（或经核验的等效流程），而不是经典 OAuth App 的宽泛 `repo` scope；Git Credential Manager 可作为实现候选。OAuth 应用注册与产品身份确定后再评估和排期。token 只放在系统钥匙串/凭证管理器中，SQLite 只保存引用和元数据，不进入 URL、argv、仓库或日志；不默认要求用户手工创建个人访问令牌。
+2. **SSH 认证与密钥生成：不依赖 GitHub App/OAuth 注册，可在该切片启动后独立推进。** 支持已有 SSH 密钥，以及在用户明确同意后于本机生成 OpenSSH 密钥（ed25519），把公钥登记为 GitHub 账号的 Authentication Key，再由系统 Git/OpenSSH 与 ssh-agent 完成推送。私钥不离开本机，不写入 SQLite、仓库、日志或应用内明文配置。生成流程必须说明口令、备份、替换/吊销和丢失私钥的后果；不能通过关闭 host key 校验或自行实现 SSH 协议来简化。
+3. **提交签名：可选，优先 SSH 签名，与推送认证解耦。** SSH 签名使用 Git 2.34+ 的签名能力；同一把 SSH 密钥同时用于认证和签名时，按 GitHub 要求分别登记为 Authentication Key 和 Signing Key，提交邮箱须是 GitHub 账号中已验证的邮箱。GPG 留作已有密钥用户的高级支持；不把 keyserver 上传作为 GitHub 推送授权或验签的步骤。开启后，commit、amend、rebase、cherry-pick、squash 等应用内会创建提交的路径行为必须一致；签名失败要明确报错，不能静默降级为未签名提交。
+
+**实施边界：** 这项工作排在真实桌面验收和当前本地切片收口之后，并把远程 fetch/pull/push 的错误、取消、过期和用户可见状态一起纳入该切片。未完成前不标记相关能力为已完成；认证失败不自动重放，让用户重新登录或切换认证方式。开工时再明确应用身份、OAuth 注册和凭据存储的最终边界。

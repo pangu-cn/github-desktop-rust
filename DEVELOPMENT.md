@@ -73,15 +73,40 @@ or desktop automation. Covered flows:
   scrolls into view. Clear the selection, verify Down selects the first changed
   line and scrolls back, and verify arrow keys in the path or commit-message
   input do not change diff selection
-- Press Tab from the focused repository path and verify focus moves through the
-  branch name, the diff, the commit message, and wraps to the path; press
-  Shift+Tab to move backward and wrap from the path to the commit message.
-  Type one character after each move to prove that the intended control
-  receives input. Verify the focused diff shows its accent border and responds
-  to Up/Down immediately. With a screen-reader tree inspector, verify the diff
-  Group name/description, `Added line:`/`Removed line:` CheckBox labels and
-  toggled state, the active changed line as active descendant, and the
-  TextInput/MultilineTextInput labels
+- In the shared text editor, verify Shift+Left/Right/Up/Down/Home/End and
+  Shift-click selection, per-line Home/End, Up/Down with a remembered column,
+  mouse click and drag caret placement, Ctrl/Cmd+A, copy/cut, selection-aware
+  paste, and undo/redo. Include Unicode and multi-line input, single-line
+  newline flattening, an external value replacement clearing undo history, and
+  the same core editor behavior in a conflict editor
+- Double-click a word to verify its Unicode word segment is selected without
+  splitting graphemes; triple-click to verify the whole line, including LF or
+  CRLF terminators. Verify Ctrl/Cmd+Home/End move to document edges and that
+  Shift+Ctrl/Cmd+Home/End extends the selection from the fixed anchor
+- In a short multi-line editor with content taller than its viewport, move the
+  caret with arrows and Ctrl/Cmd+Home/End, then insert a new final line; verify
+  the caret line scrolls into view with minimal movement. Repeat in the
+  conflict editor, commit message, and rebase message editors
+- Start a real IME composition and verify that only the marked composing text is
+  underlined, including multi-line input and mixed-width text; commit and cancel
+  compositions to check that the underline follows the range and disappears.
+  Synthetic GPUI text-input hooks are not a substitute for real IME validation
+- Press Tab from the focused repository path and verify focus moves through
+  Open/Refresh, the branch-name input and branch actions, file and history rows
+  and their actions, diff mode/hunk controls, the diff area, commit message,
+  Amend, Commit, and wraps to the path; Shift+Tab reverses the order. Type into
+  text inputs or activate focused controls with Enter/Space to prove that the
+  intended control receives input. Verify focused buttons/rows/toggles have
+  accessible roles/labels and selected/toggled state, disabled controls stay
+  focusable but do nothing, and the diff Group name/description, changed-line
+  CheckBox labels/toggled state, active descendant, and TextInput labels are
+  present. Changed-line checkboxes use the diff selection keys rather than
+  individual Tab stops; hunk Select/Stage controls are Tab stops
+- Cancel and confirm an inline Discard confirmation from the keyboard and verify
+  that after its focused button unmounts focus returns to Refresh repository
+  while a repository is open. Verify the no-repository recovery target is Open
+  repository when a focused control on the welcome page unmounts; recent-list
+  removal should still prefer the next row's Open button
 - Open a modified text file whose last line has no final newline and select
   only one side of its replacement: verify the selection bar warns about the
   no-final-newline boundary and clicking **Stage selected lines** is rejected
@@ -217,20 +242,52 @@ or desktop automation. Covered flows:
   commit messages (local validation, no new snapshot)
 - make an external change so a commit is stale; verify the error is shown, the
   real Git state is refreshed, and the failed write is not automatically replayed
+- Open a repository, close and restart the app without a command-line path, and
+  verify it reopens the last repository from the SQLite registry. Pass an
+  explicit path and verify it takes precedence, and check that the registry has
+  one row for the path with a fresh `last_opened_at` plus a matching
+  `ui.last_repository` preference. If the app-data database cannot be opened or
+  written, verify repository actions still work and `registry_unavailable` is
+  shown
+- Open the welcome page with at least two saved repositories and verify the
+  Recent repositories list is in most-recent activity order, shows each alias
+  or folder name and path, and opens a valid entry with pointer and Tab/Enter.
+  Verify focus moves to the persistent top-bar Open button. Mark a saved folder
+  missing and verify the entry stays listed as Folder not found, Open refuses
+  with `recent_repository_unavailable` without changing the repository, and
+  Remove clears the row and any matching `ui.last_repository` preference.
+  Verify focus moves to the next row's Open button, or to the top-bar Open
+  button after the list becomes empty.
 
-CI runs the same `cargo test --workspace` command on Windows and macOS. GPUI's
-`test-support` dependency requires `proptest 1.12.0`; if a Cargo mirror has a
-stale index and cannot resolve it, temporarily fetch from crates.io or update
-the mirror. A visible-desktop (non-headless) manual smoke and real IME
-composition are still separate follow-ups.
+The SQLite registry tests cover transactional migrations and rollback, reopen
+persistence, repository CRUD/duplicate path handling/alias/recent ordering,
+preference updates, backup snapshots, and schema secrecy. They are unit and
+integration tests in `ghd-infra`. The desktop opens this database at startup,
+restores the saved repository when it is still present, registers and touches
+repositories on successful opens, and shows a visible notice if storage fails.
+GPUI tests cover save/reopen, startup preference precedence, no-registry
+degradation, write-failure reporting, recent-list open with focus handoff,
+missing-path refusal/removal/preference cleanup, recent-list focus handoff,
+and window-level focus recovery after an inline confirmation unmounts. A
+recent-repository list is available on the welcome page; alias editing and
+backup/restore UI are not exposed yet.
+
+CI runs the same `cargo test --workspace` command on Windows and macOS. The
+repository uses SHA-256 object IDs, so the workflow uses
+`actions/checkout@v7.0.1`; earlier `v4` runs failed in Checkout before tests
+started. A run after this workflow change is still needed to verify Windows
+and macOS. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
+Cargo mirror has a stale index and cannot resolve it, temporarily fetch from
+crates.io or update the mirror. A visible-desktop (non-headless) manual smoke
+and real IME composition are still separate follow-ups.
 
 ## Architecture
 
 - `crates/domain` — pure domain models and validation (`RepositoryKey`, `GitPath`, branch, commit, diff, and status models)
 - `crates/application` — `RepositoryService`, `RepositoryCoordinator`, write preconditions/optimistic revision validation, and the `GitEngine` port
 - `crates/contracts` — serializable view models and `CommandError` boundary types
-- `crates/infra` — system Git CLI adapter, parsers, and real-repository integration tests
-- `apps/desktop` — the GPUI native application: all layout, event handling, focus, and text editing
+- `crates/infra` — system Git CLI adapter, parsers, real-repository integration tests, and the SQLite repository-registry/preferences persistence layer wired into desktop startup/open flows
+- `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, and app-wide keyboard/accessibility activation
 - `docs` — architecture decisions, migration plan, roadmap, parity matrix, and implementation progress
 
 The GPUI event handlers validate local input, run Git use cases on a Tokio

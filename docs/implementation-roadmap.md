@@ -172,6 +172,8 @@
 
 ### M3（W25–W36）：账号与同步 Alpha
 
+> **GPUI 路线与认证暂缓（2027-01-01）：** 本节仍是带 Tauri 时期前提的历史计划；当前进度和已确认的认证与签名边界见[实施进度](./implementation-progress.md)的“认证与提交签名计划（尚未实施）”。浏览器 OAuth/GitHub App 授权在应用注册就绪前暂缓；SSH 认证、本机生成密钥与可选 SSH 提交签名不依赖该注册，可另行推进。本节不是当前已排期或已实施的承诺。
+
 - **身份：** 新 OAuth 应用、系统浏览器授权、token 轮换/失效、keychain、多账号同 endpoint、仓库分配、Git credential/askpass trampoline、身份校验。
 - **同步：** clone/fetch/pull/push、进度/取消/超时、非快进、权限/认证失败、远端跟踪分支、分支/标签 push 选择；Git CLI 仍执行网络写操作。
 - **平台：** 代理/PAC/CA/企业证书、SSH 代理/配置兼容、GitHub Enterprise 登录；不把 token 放入 URL/argv/日志。
