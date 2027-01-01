@@ -10,8 +10,12 @@ gaps see [implementation progress](implementation-progress.md).
 ## Repository basics
 
 In the native window, enter the path of a local Git repository in the top bar
-and select **Open** (or press Enter while the path field is focused). Select a
-branch to browse its history and select a changed file to read its patch. Use
+and select **Open** (or press Enter while the path field is focused). Select
+**Browse…** to choose a repository folder in the native system chooser. A
+selected folder fills the path field and starts opening; cancelling leaves the
+current path unchanged. While the chooser is open, Open, Refresh, and Browse are
+disabled. Select a branch to browse its history and select a changed file to
+read its patch. Use
 **Stage** / **Unstage** on a file, then enter a commit message and select
 **Commit staged changes**; **Amend last commit** reuses the staged index (or
 just rewrites the message when nothing is staged). **Discard** asks for inline
@@ -35,8 +39,22 @@ most-recently-used order. Each row shows its alias (when set) or folder name
 and full path. **Open** reopens a saved repository. A row whose folder is
 missing or inaccessible is marked **Folder not found**, cannot be opened, and
 stays listed until you select **Remove**. Removing the last-opened record also
-clears the matching `ui.last_repository` preference. Alias editing and a
-backup/restore screen are not exposed yet.
+clears the matching `ui.last_repository` preference. Each row also offers
+**Rename** to edit its optional display alias inline. The editor starts with
+the saved alias (empty if none). Press Enter or select **Save alias** to store
+the trimmed value; leaving it empty clears the alias and shows the folder name
+again. **Cancel alias** discards the draft. Focus returns to that row's
+**Rename** action after Save or Cancel.
+
+The welcome page's **REGISTRY BACKUPS** section offers **Back up registry…** and
+**Restore backup…**. Back up opens a native save dialog and writes a SQLite
+snapshot of repositories, aliases, and preferences; it contains no credentials.
+Restore first opens a file chooser, then shows an inline confirmation naming the
+chosen file. **Restore registry** replaces the saved repositories, aliases, and
+preferences and refreshes the recent list; **Cancel** leaves the current
+registry unchanged. Restore accepts current-schema snapshots only. Invalid,
+missing-table, or newer-schema files are rejected without changing the live
+registry.
 
 ## Staging and diff selection
 
@@ -90,7 +108,7 @@ Include the paired change on that boundary or the whole hunk instead.
 
 **Tab** and **Shift+Tab** move focus through every currently rendered
 actionable control in visual order and wrap at the ends. This includes the
-repository path, Open/Refresh, branch controls and rows, visible rebase-todo
+repository path, Open/Refresh/Browse, branch controls and rows, visible rebase-todo
 controls, file rows and their Stage/Unstage/Discard/Mark resolved actions,
 history rows and Cherry-pick/Revert, diff side selectors, hunk controls, the
 diff area, commit message, Amend, Commit, and visible confirmations. Text

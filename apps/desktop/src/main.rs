@@ -73,6 +73,18 @@ fn recent_repository_remove_focus_key(id: RepositoryId) -> String {
     format!("recent-remove:{id}")
 }
 
+fn recent_repository_rename_focus_key(id: RepositoryId) -> String {
+    format!("recent-rename:{id}")
+}
+
+fn repository_alias_save_focus_key(id: RepositoryId) -> String {
+    format!("alias-save:{id}")
+}
+
+fn repository_alias_cancel_focus_key(id: RepositoryId) -> String {
+    format!("alias-cancel:{id}")
+}
+
 fn recent_repository_title(record: &RepositoryRecord) -> String {
     record
         .alias
@@ -144,6 +156,9 @@ struct DesktopApp {
     branch_name_value: Entity<String>,
     conflict_editor_value: Entity<String>,
     reword_message_value: Entity<String>,
+    alias_value: Entity<String>,
+    alias_editor_target: Option<RepositoryId>,
+    alias_editor_focus: RefCell<Option<FocusHandle>>,
     _conflict_editor_subscription: Subscription,
     _focus_lost_subscription: Subscription,
     amend: bool,
@@ -192,6 +207,9 @@ struct DesktopApp {
     diff_error: Option<UiError>,
 
     working: bool,
+    repository_picker_open: bool,
+    registry_backup_dialog_open: bool,
+    pending_registry_restore: Option<PathBuf>,
     writing: bool,
     error: Option<UiError>,
     status_message: String,
@@ -346,6 +364,7 @@ impl DesktopApp {
         let branch_name_value = cx.new(|_| String::new());
         let conflict_editor_value = cx.new(|_| String::new());
         let reword_message_value = cx.new(|_| String::new());
+        let alias_value = cx.new(|_| String::new());
         let diff_keyboard_focus = cx.focus_handle().tab_stop(true);
         let control_focus = RefCell::new(HashMap::new());
         let conflict_editor_subscription = cx.observe(&conflict_editor_value, |this, value, cx| {
@@ -383,6 +402,9 @@ impl DesktopApp {
             branch_name_value,
             conflict_editor_value,
             reword_message_value,
+            alias_value,
+            alias_editor_target: None,
+            alias_editor_focus: RefCell::new(None),
             _conflict_editor_subscription: conflict_editor_subscription,
             _focus_lost_subscription: focus_lost_subscription,
             amend: false,
@@ -425,6 +447,9 @@ impl DesktopApp {
             diff_loading: false,
             diff_error: None,
             working: false,
+            repository_picker_open: false,
+            registry_backup_dialog_open: false,
+            pending_registry_restore: None,
             writing: false,
             error: None,
             status_message: "Open a local Git repository to begin.".into(),
@@ -540,6 +565,8 @@ impl DesktopApp {
         // top bar first, so keyboard focus is never left on a removed element.
         let focus_handle = self.action_focus("action:open-repository", cx);
         window.focus(&focus_handle, cx);
+        self.clear_repository_alias_edit(cx);
+        self.pending_registry_restore = None;
         let path = record.path.to_string_lossy().into_owned();
         self.path_value.update(cx, |value, cx| {
             *value = path;
@@ -623,6 +650,9 @@ impl DesktopApp {
             return;
         }
 
+        if self.alias_editor_target == Some(id) {
+            self.clear_repository_alias_edit(cx);
+        }
         if removed {
             self.error = None;
             self.status_message = "Removed the repository from Recent repositories.".into();
@@ -645,6 +675,178 @@ impl DesktopApp {
             .unwrap_or_else(|| "action:open-repository".into());
         let focus_handle = self.action_focus(&focus_key, cx);
         window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    fn clear_repository_alias_edit(&mut self, cx: &mut Context<Self>) {
+        self.alias_editor_target = None;
+        if !self.alias_value.read(cx).is_empty() {
+            self.alias_value.update(cx, |value, cx| {
+                value.clear();
+                cx.notify();
+            });
+        }
+    }
+
+    fn start_editing_repository_alias(
+        &mut self,
+        id: RepositoryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.working {
+            return;
+        }
+        let Some(record) = self
+            .recent_repositories
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+        else {
+            self.error = Some(UiError::local(
+                "recent_repository_missing",
+                "The selected recent repository is no longer in the saved list.",
+                "Choose another recent repository or open a path directly.",
+            ));
+            self.status_message = "The recent repository is no longer saved.".into();
+            cx.notify();
+            return;
+        };
+
+        self.alias_editor_target = Some(id);
+        let alias = record.alias.clone().unwrap_or_default();
+        self.alias_value.update(cx, |value, cx| {
+            *value = alias;
+            cx.notify();
+        });
+        self.error = None;
+        self.status_message = format!(
+            "Editing the display name for {}.",
+            recent_repository_title(&record)
+        );
+        if let Some(focus_handle) = self.alias_editor_focus.borrow().clone() {
+            window.focus(&focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_repository_alias_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.alias_editor_target else {
+            return;
+        };
+        self.clear_repository_alias_edit(cx);
+        self.error = None;
+        self.status_message = "Repository alias edit cancelled.".into();
+        let focus_key = if self
+            .recent_repositories
+            .iter()
+            .any(|record| record.id == id)
+        {
+            recent_repository_rename_focus_key(id)
+        } else {
+            "action:open-repository".into()
+        };
+        let focus_handle = self.action_focus(&focus_key, cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
+    fn save_repository_alias(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(id) = self.alias_editor_target else {
+            return;
+        };
+        let alias = self.alias_value.read(cx).trim().to_owned();
+        let normalized = (!alias.is_empty()).then_some(alias.as_str());
+        let result = match self.registry.as_mut() {
+            Some(registry) => registry.set_repository_alias(id, normalized).map(|_| ()),
+            None => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    "Saved repositories are not available in this session.",
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message = "Saved repositories are unavailable.".into();
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(error) = result {
+            match error {
+                RegistryError::RepositoryNotFound { .. } => {
+                    self.clear_repository_alias_edit(cx);
+                    if let Err(refresh_error) = self.refresh_recent_repositories() {
+                        self.error = Some(UiError::local(
+                            "registry_unavailable",
+                            format!(
+                                "The repository no longer exists and the recent list could not be refreshed: {refresh_error}"
+                            ),
+                            REGISTRY_UNAVAILABLE_RECOVERY,
+                        ));
+                        self.status_message =
+                            "The recent repository list could not be refreshed.".into();
+                    } else {
+                        self.error = Some(UiError::local(
+                            "recent_repository_missing",
+                            "That repository no longer exists in the saved list.",
+                            "Choose another recent repository or open a path directly.",
+                        ));
+                        self.status_message = "The recent repository no longer exists.".into();
+                    }
+                    let focus_handle = self.action_focus("action:open-repository", cx);
+                    window.focus(&focus_handle, cx);
+                    cx.notify();
+                    return;
+                }
+                error => {
+                    self.error = Some(UiError::local(
+                        "registry_unavailable",
+                        format!("Could not save the repository alias: {error}"),
+                        REGISTRY_UNAVAILABLE_RECOVERY,
+                    ));
+                    self.status_message = "The repository alias could not be saved.".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+
+        let cleared = normalized.is_none();
+        self.clear_repository_alias_edit(cx);
+        let refresh = self.refresh_recent_repositories();
+        let focus_key = if self
+            .recent_repositories
+            .iter()
+            .any(|record| record.id == id)
+        {
+            recent_repository_rename_focus_key(id)
+        } else {
+            "action:open-repository".into()
+        };
+        let focus_handle = self.action_focus(&focus_key, cx);
+        window.focus(&focus_handle, cx);
+        match refresh {
+            Ok(()) => {
+                self.error = None;
+                self.status_message = if cleared {
+                    "Cleared the repository alias.".into()
+                } else {
+                    "Saved the repository alias.".into()
+                };
+            }
+            Err(error) => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    format!(
+                        "The repository alias was saved, but the recent list could not be refreshed: {error}"
+                    ),
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message = "The recent repository list could not be refreshed.".into();
+            }
+        }
         cx.notify();
     }
 
@@ -755,6 +957,331 @@ impl DesktopApp {
     // Commands sent from the GPUI view.
     // ------------------------------------------------------------------
 
+    fn browse_for_repository_folder(&mut self, cx: &mut Context<Self>) {
+        if self.working || self.repository_picker_open {
+            return;
+        }
+        if self.block_on_rebase_todo_plan("choose another repository folder", cx) {
+            return;
+        }
+        if self.block_on_unsaved_conflict_draft("choose another repository folder", cx) {
+            return;
+        }
+
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a Git repository folder".into()),
+        });
+        self.repository_picker_open = true;
+        self.error = None;
+        self.status_message = "Choose a repository folder...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.repository_picker_open = false;
+                match response {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(selected) = paths.into_iter().next() else {
+                            this.status_message = "Folder selection cancelled.".into();
+                            cx.notify();
+                            return;
+                        };
+                        let Some(path) = selected.to_str() else {
+                            this.error = Some(UiError::local(
+                                "invalid_input",
+                                "The selected repository path is not valid Unicode.",
+                                "Choose another folder or type the path in the top bar.",
+                            ));
+                            this.status_message =
+                                "The selected folder path is not supported.".into();
+                            cx.notify();
+                            return;
+                        };
+                        let path = path.to_owned();
+                        this.path_value.update(cx, |value, cx| {
+                            *value = path;
+                            cx.notify();
+                        });
+                        this.open_repository(cx);
+                    }
+                    Ok(Ok(None)) => {
+                        this.status_message = "Folder selection cancelled.".into();
+                    }
+                    Ok(Err(error)) => {
+                        this.error = Some(UiError::local(
+                            "repository_picker_unavailable",
+                            format!("Could not open the folder chooser: {error}"),
+                            "Type or paste the repository path in the top bar instead.",
+                        ));
+                        this.status_message = "The folder chooser could not be opened.".into();
+                    }
+                    Err(error) => {
+                        this.error = Some(UiError::local(
+                            "repository_picker_unavailable",
+                            format!("The folder chooser closed unexpectedly: {error:?}"),
+                            "Try Browse again or type the repository path in the top bar.",
+                        ));
+                        this.status_message = "The folder chooser closed unexpectedly.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn backup_registry_to_file(&mut self, cx: &mut Context<Self>) {
+        if self.working
+            || self.repository_picker_open
+            || self.registry_backup_dialog_open
+            || self.pending_registry_restore.is_some()
+        {
+            return;
+        }
+        if self.registry.is_none() {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                "Saved repositories are not available in this session.",
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message = "Saved repositories are unavailable.".into();
+            cx.notify();
+            return;
+        }
+        let start_directory = registry_database_path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .filter(|directory| directory.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&start_directory, Some("registry-backup.sqlite3"));
+        self.registry_backup_dialog_open = true;
+        self.error = None;
+        self.status_message = "Choose where to save the registry backup...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.registry_backup_dialog_open = false;
+                match response {
+                    Ok(Ok(Some(destination))) => {
+                        let result = match this.registry.as_ref() {
+                            Some(registry) => registry.backup_to(&destination),
+                            None => {
+                                this.error = Some(UiError::local(
+                                    "registry_unavailable",
+                                    "Saved repositories are not available in this session.",
+                                    REGISTRY_UNAVAILABLE_RECOVERY,
+                                ));
+                                this.status_message = "Saved repositories are unavailable.".into();
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        match result {
+                            Ok(()) => {
+                                this.error = None;
+                                this.status_message =
+                                    format!("Saved registry backup to {}.", destination.display());
+                            }
+                            Err(error) => {
+                                this.error = Some(UiError::local(
+                                    "registry_backup_failed",
+                                    format!("Could not save the registry backup: {error}"),
+                                    "Choose a writable destination and try again; the current registry was not changed.",
+                                ));
+                                this.status_message =
+                                    "The registry backup could not be saved.".into();
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        this.status_message = "Registry backup cancelled.".into();
+                    }
+                    Ok(Err(error)) => {
+                        this.error = Some(UiError::local(
+                            "registry_backup_failed",
+                            format!("Could not open the registry backup save dialog: {error}"),
+                            "Try again or type a path directly when opening a repository.",
+                        ));
+                        this.status_message =
+                            "The registry backup save dialog could not be opened.".into();
+                    }
+                    Err(error) => {
+                        this.error = Some(UiError::local(
+                            "registry_backup_failed",
+                            format!("The registry backup save dialog closed unexpectedly: {error:?}"),
+                            "Try again; the current registry was not changed.",
+                        ));
+                        this.status_message =
+                            "The registry backup save dialog closed unexpectedly.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_registry_restore_file(&mut self, cx: &mut Context<Self>) {
+        if self.working
+            || self.repository_picker_open
+            || self.registry_backup_dialog_open
+            || self.pending_registry_restore.is_some()
+        {
+            return;
+        }
+        if self.registry.is_none() {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                "Saved repositories are not available in this session.",
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message = "Saved repositories are unavailable.".into();
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a registry backup to restore".into()),
+        });
+        self.registry_backup_dialog_open = true;
+        self.error = None;
+        self.status_message = "Choose a registry backup to restore...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let response = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.registry_backup_dialog_open = false;
+                match response {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(path) = paths.into_iter().next() else {
+                            this.status_message = "Registry restore cancelled.".into();
+                            cx.notify();
+                            return;
+                        };
+                        if !path.is_file() {
+                            this.error = Some(UiError::local(
+                                "registry_restore_failed",
+                                format!(
+                                    "The selected registry backup is not a regular file: {}",
+                                    path.display()
+                                ),
+                                "Choose a registry SQLite backup file, or cancel and keep the current registry.",
+                            ));
+                            this.status_message =
+                                "The selected registry backup is not a file.".into();
+                        } else {
+                            this.clear_repository_alias_edit(cx);
+                            this.error = None;
+                            this.pending_registry_restore = Some(path);
+                            this.status_message =
+                                "Review the confirmation before restoring the registry backup."
+                                    .into();
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        this.status_message = "Registry restore cancelled.".into();
+                    }
+                    Ok(Err(error)) => {
+                        this.error = Some(UiError::local(
+                            "registry_restore_failed",
+                            format!("Could not open the registry backup chooser: {error}"),
+                            "Try again or check that the backup file is readable.",
+                        ));
+                        this.status_message =
+                            "The registry backup chooser could not be opened.".into();
+                    }
+                    Err(error) => {
+                        this.error = Some(UiError::local(
+                            "registry_restore_failed",
+                            format!(
+                                "The registry backup chooser closed unexpectedly: {error:?}"
+                            ),
+                            "Try again; the current registry was not changed.",
+                        ));
+                        this.status_message =
+                            "The registry backup chooser closed unexpectedly.".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_registry_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working {
+            return;
+        }
+        let Some(path) = self.pending_registry_restore.clone() else {
+            return;
+        };
+        let result = match self.registry.as_mut() {
+            Some(registry) => registry.restore_from(&path),
+            None => {
+                self.error = Some(UiError::local(
+                    "registry_unavailable",
+                    "Saved repositories are not available in this session.",
+                    REGISTRY_UNAVAILABLE_RECOVERY,
+                ));
+                self.status_message = "Saved repositories are unavailable.".into();
+                cx.notify();
+                return;
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.pending_registry_restore = None;
+                self.clear_repository_alias_edit(cx);
+                let refresh = self.refresh_recent_repositories();
+                let focus_handle = self.action_focus("action:restore-registry-backup", cx);
+                window.focus(&focus_handle, cx);
+                if let Err(error) = refresh {
+                    self.error = Some(UiError::local(
+                        "registry_unavailable",
+                        format!(
+                            "The registry was restored, but the recent repository list could not be read: {error}"
+                        ),
+                        REGISTRY_UNAVAILABLE_RECOVERY,
+                    ));
+                    self.status_message =
+                        "The recent repository list could not be refreshed.".into();
+                } else {
+                    self.error = None;
+                    self.status_message = format!("Restored the registry from {}.", path.display());
+                }
+            }
+            Err(error) => {
+                self.error = Some(UiError::local(
+                    "registry_restore_failed",
+                    format!("Could not restore the registry backup: {error}"),
+                    "Choose a valid current-schema registry backup, or cancel and keep the existing registry.",
+                ));
+                self.status_message = "The registry backup could not be restored.".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_registry_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_registry_restore.take().is_none() {
+            return;
+        }
+        self.error = None;
+        self.status_message = "Registry restore cancelled.".into();
+        let focus_handle = self.action_focus("action:restore-registry-backup", cx);
+        window.focus(&focus_handle, cx);
+        cx.notify();
+    }
+
     fn open_repository(&mut self, cx: &mut Context<Self>) {
         if self.working {
             return;
@@ -804,6 +1331,8 @@ impl DesktopApp {
                 match outcome {
                     Ok(view) => {
                         this.reset_conflict_editor_state(cx);
+                        this.clear_repository_alias_edit(cx);
+                        this.pending_registry_restore = None;
                         this.selected_branch = None;
                         this.selected_file = None;
                         this.conflict_show_combined_diff = false;
@@ -4189,7 +4718,12 @@ impl DesktopApp {
             .text_color(rgb(TEXT))
             .child(path_editor.cached(StyleRefinement::default().size_full()));
 
-        let open_enabled = !self.working;
+        let open_enabled = !self.working && !self.repository_picker_open;
+        let open_disabled_reason = if self.repository_picker_open {
+            "Disabled: finish or cancel the folder chooser first."
+        } else {
+            "Disabled: wait for the current repository operation to finish."
+        };
         let open_focus = self.action_focus("action:open-repository", cx);
         let open_button = div()
             .id("open-repository")
@@ -4208,16 +4742,17 @@ impl DesktopApp {
             .on_click(cx.listener(|this, _, _, cx| this.open_repository(cx)))
             .action_focus(&open_focus, gpui::Role::Button, "Open repository")
             .when(!open_enabled, |element| {
-                element.aria_description(
-                    "Disabled: wait for the current repository operation to finish.",
-                )
+                element.aria_description(open_disabled_reason)
             })
             .child("Open");
 
-        let refresh_enabled = !self.working && self.repository.is_some();
+        let refresh_enabled =
+            !self.working && !self.repository_picker_open && self.repository.is_some();
         let refresh_focus = self.action_focus("action:refresh-repository", cx);
         let refresh_disabled_reason = if self.repository.is_none() {
             "Disabled: open a repository first."
+        } else if self.repository_picker_open {
+            "Disabled: finish or cancel the folder chooser first."
         } else {
             "Disabled: wait for the current repository operation to finish."
         };
@@ -4243,6 +4778,40 @@ impl DesktopApp {
                 element.aria_description(refresh_disabled_reason)
             })
             .child("Refresh");
+
+        let browse_enabled = !self.working && !self.repository_picker_open;
+        let browse_focus = self.action_focus("action:browse-repository", cx);
+        let browse_disabled_reason = if self.repository_picker_open {
+            "Disabled: the folder chooser is already open."
+        } else {
+            "Disabled: wait for the current repository operation to finish."
+        };
+        let browse_button = div()
+            .id("browse-repository")
+            .debug_selector(|| "browse-repository".into())
+            .flex_none()
+            .h(px(36.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL_ALT))
+            .text_color(rgb(if browse_enabled { TEXT } else { MUTED }))
+            .when(browse_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.browse_for_repository_folder(cx)))
+            .action_focus(
+                &browse_focus,
+                gpui::Role::Button,
+                "Browse for repository folder",
+            )
+            .when(!browse_enabled, |element| {
+                element.aria_description(browse_disabled_reason)
+            })
+            .child("Browse…");
 
         div()
             .flex_none()
@@ -4296,12 +4865,13 @@ impl DesktopApp {
             .child(path_input)
             .child(open_button)
             .child(refresh_button)
+            .child(browse_button)
             .into_any_element()
     }
 
     fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = self.repository.as_ref() else {
-            return self.render_welcome(cx);
+            return self.render_welcome(window, cx);
         };
         div()
             .flex_1()
@@ -4778,7 +5348,7 @@ impl DesktopApp {
             .into_any_element()
     }
 
-    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_welcome(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut panel = div()
             .flex_1()
             .min_h(px(0.))
@@ -4820,15 +5390,156 @@ impl DesktopApp {
                             .text_color(rgb(MUTED))
                             .child("No WebView, browser runtime, or Node toolchain is involved."),
                     ),
-            );
+        );
         if !self.recent_repositories.is_empty() {
-            panel = panel.child(self.render_recent_repositories(cx));
+            panel = panel.child(self.render_recent_repositories(window, cx));
+        }
+        if self.registry.is_some() {
+            panel = panel.child(self.render_registry_backups(cx));
         }
         panel.into_any_element()
     }
 
-    fn render_recent_repositories(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_recent_repositories(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let alias_editor = window.use_state(cx, |window, cx| {
+            Editor::over(
+                self.alias_value.clone(),
+                true,
+                "Optional display name; leave empty to clear",
+                window,
+                cx,
+            )
+        });
+        let alias_focus = alias_editor.read(cx).focus_handle.clone();
+        *self.alias_editor_focus.borrow_mut() = Some(alias_focus.clone());
+        let alias_target = self.alias_editor_target.and_then(|id| {
+            self.recent_repositories
+                .iter()
+                .find(|record| record.id == id)
+                .cloned()
+        });
         let mut rows = Vec::with_capacity(self.recent_repositories.len());
+        let alias_focused = alias_focus.is_focused(window);
+        let alias_panel = alias_target.as_ref().map(|record| {
+            let id = record.id;
+            let id_key = id.as_i64() as usize;
+            let title = recent_repository_title(record);
+            let path_label = record.path.to_string_lossy().into_owned();
+            let save_label = format!("Save repository alias: {path_label}");
+            let cancel_label = format!("Cancel repository alias edit: {path_label}");
+            let save_focus = self.action_focus(&repository_alias_save_focus_key(id), cx);
+            let cancel_focus = self.action_focus(&repository_alias_cancel_focus_key(id), cx);
+
+            let alias_input = div()
+                .id("repository-alias-input")
+                .debug_selector(|| "repository-alias-input".into())
+                .key_context("TextInput")
+                .track_focus(&alias_focus)
+                .role(gpui::Role::TextInput)
+                .aria_label("Repository alias")
+                .aria_description(
+                    "Optional display name for this recent repository; leave empty to clear it.",
+                )
+                .map(standard_actions(alias_editor.clone()))
+                .on_action(
+                    cx.listener(|this, _: &Enter, window, cx| {
+                        this.save_repository_alias(window, cx)
+                    }),
+                )
+                .flex_1()
+                .min_w(px(160.))
+                .h(px(36.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(if alias_focused { ACCENT } else { BORDER }))
+                .bg(rgb(INPUT_BG))
+                .cursor(CursorStyle::IBeam)
+                .line_height(px(20.))
+                .text_size(px(13.))
+                .text_color(rgb(TEXT))
+                .child(alias_editor.cached(StyleRefinement::default().size_full()));
+
+            let save_button = div()
+                .id(("alias-save", id_key))
+                .debug_selector(move || format!("alias-save-{}", id.as_i64()))
+                .flex_none()
+                .h(px(36.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .bg(rgb(ACCENT_DARK))
+                .text_size(px(12.))
+                .text_color(rgb(0xffffff))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(|this, _, window, cx| this.save_repository_alias(window, cx)))
+                .action_focus(&save_focus, gpui::Role::Button, save_label)
+                .child("Save alias");
+
+            let cancel_button =
+                div()
+                    .id(("alias-cancel", id_key))
+                    .debug_selector(move || format!("alias-cancel-{}", id.as_i64()))
+                    .flex_none()
+                    .h(px(36.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.cancel_repository_alias_edit(window, cx)
+                    }))
+                    .action_focus(&cancel_focus, gpui::Role::Button, cancel_label)
+                    .child("Cancel alias");
+
+            div()
+                .id("repository-alias-editor")
+                .debug_selector(|| "repository-alias-editor".into())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(PANEL_ALT))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(ACCENT))
+                        .child(format!("DISPLAY NAME · {title}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(format!("{path_label} — leave empty to clear the alias")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(alias_input)
+                        .child(save_button)
+                        .child(cancel_button),
+                )
+                .into_any_element()
+        });
         for record in &self.recent_repositories {
             let id = record.id;
             let id_key = id.as_i64() as usize;
@@ -4851,6 +5562,13 @@ impl DesktopApp {
             } else {
                 ""
             };
+            let rename_label = format!("Rename repository alias: {path_label}");
+            let rename_description = if self.working {
+                "Disabled: wait for the current repository operation to finish."
+            } else {
+                ""
+            };
+            let rename_focus = self.action_focus(&recent_repository_rename_focus_key(id), cx);
 
             let open_button = div()
                 .id(("recent-open", id_key))
@@ -4902,6 +5620,34 @@ impl DesktopApp {
                 })
                 .child("Remove");
 
+            let rename_button = (self.alias_editor_target != Some(id)).then(|| {
+                div()
+                    .id(("recent-rename", id_key))
+                    .debug_selector(move || format!("recent-rename-{}", id.as_i64()))
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(PANEL))
+                    .text_size(px(12.))
+                    .text_color(rgb(if self.working { MUTED } else { TEXT }))
+                    .when(!self.working, |element| {
+                        element.cursor(CursorStyle::PointingHand)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_editing_repository_alias(id, window, cx)
+                    }))
+                    .action_focus(&rename_focus, gpui::Role::Button, rename_label)
+                    .when(!rename_description.is_empty(), |element| {
+                        element.aria_description(rename_description)
+                    })
+                    .child("Rename")
+                    .into_any_element()
+            });
+
             rows.push(
                 div()
                     .id(("recent-repository-row", id_key))
@@ -4947,16 +5693,21 @@ impl DesktopApp {
                             .flex()
                             .gap_2()
                             .child(open_button)
+                            .when_some(rename_button, |element, button| element.child(button))
                             .child(remove_button),
                     )
                     .into_any_element(),
             );
         }
-        div()
+        let mut section = div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(muted_label("RECENT REPOSITORIES"))
+            .child(muted_label("RECENT REPOSITORIES"));
+        if let Some(panel) = alias_panel {
+            section = section.child(panel);
+        }
+        section
             .child(
                 div()
                     .id("recent-repositories-list")
@@ -4971,6 +5722,178 @@ impl DesktopApp {
                     .children(rows),
             )
             .into_any_element()
+    }
+
+    fn render_registry_backups(&self, cx: &mut Context<Self>) -> AnyElement {
+        let disabled_reason = if self.working {
+            Some("Disabled: wait for the current repository operation to finish.")
+        } else if self.repository_picker_open {
+            Some("Disabled: finish or cancel the folder chooser first.")
+        } else if self.registry_backup_dialog_open {
+            Some("Disabled: finish or cancel the open file chooser first.")
+        } else if self.pending_registry_restore.is_some() {
+            Some("Disabled: confirm or cancel the pending registry restore first.")
+        } else {
+            None
+        };
+        let actions_enabled = disabled_reason.is_none();
+        let backup_focus = self.action_focus("action:backup-registry", cx);
+        let restore_focus = self.action_focus("action:restore-registry-backup", cx);
+
+        let backup_button = div()
+            .id("backup-registry-button")
+            .debug_selector(|| "backup-registry-button".into())
+            .flex_none()
+            .h(px(34.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .text_size(px(12.))
+            .text_color(rgb(if actions_enabled { TEXT } else { MUTED }))
+            .when(actions_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.backup_registry_to_file(cx)))
+            .action_focus(&backup_focus, gpui::Role::Button, "Back up registry")
+            .when(!actions_enabled, |element| {
+                element.aria_description(disabled_reason.unwrap_or(""))
+            })
+            .child("Back up registry…");
+
+        let restore_button = div()
+            .id("restore-registry-backup-button")
+            .debug_selector(|| "restore-registry-backup-button".into())
+            .flex_none()
+            .h(px(34.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .text_size(px(12.))
+            .text_color(rgb(if actions_enabled { TEXT } else { MUTED }))
+            .when(actions_enabled, |element| {
+                element.cursor(CursorStyle::PointingHand)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.choose_registry_restore_file(cx)))
+            .action_focus(
+                &restore_focus,
+                gpui::Role::Button,
+                "Restore registry backup",
+            )
+            .when(!actions_enabled, |element| {
+                element.aria_description(disabled_reason.unwrap_or(""))
+            })
+            .child("Restore backup…");
+
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(muted_label("REGISTRY BACKUPS"))
+            .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                "Snapshots include saved paths, aliases, and preferences, but no credentials.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(backup_button)
+                    .child(restore_button),
+            );
+
+        if let Some(path) = &self.pending_registry_restore {
+            let confirm_focus = self.action_focus("action:confirm-registry-restore", cx);
+            let cancel_focus = self.action_focus("action:cancel-registry-restore", cx);
+            let confirm_button = div()
+                .id("confirm-registry-restore")
+                .debug_selector(|| "confirm-registry-restore".into())
+                .flex_none()
+                .h(px(32.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .bg(rgb(0x8b2c2c))
+                .text_size(px(12.))
+                .text_color(rgb(0xffffff))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.confirm_registry_restore(window, cx)),
+                )
+                .action_focus(
+                    &confirm_focus,
+                    gpui::Role::Button,
+                    "Confirm registry restore",
+                )
+                .child("Restore registry");
+            let cancel_button = div()
+                .id("cancel-registry-restore")
+                .debug_selector(|| "cancel-registry-restore".into())
+                .flex_none()
+                .h(px(32.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL_ALT))
+                .text_size(px(12.))
+                .text_color(rgb(TEXT))
+                .cursor(CursorStyle::PointingHand)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.cancel_registry_restore(window, cx)),
+                )
+                .action_focus(&cancel_focus, gpui::Role::Button, "Cancel registry restore")
+                .child("Cancel");
+            section = section.child(
+                div()
+                    .id("registry-restore-confirmation")
+                    .debug_selector(|| "registry-restore-confirmation".into())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(0x7a5a2f))
+                    .bg(rgb(0x2a2214))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(AMBER))
+                            .whitespace_normal()
+                            .child(format!(
+                                "Restore the registry from {}?",
+                                path.display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0xc9d1d9))
+                            .child("This replaces saved repositories, aliases, and preferences. This cannot be undone."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(confirm_button)
+                            .child(cancel_button),
+                    ),
+            );
+        }
+
+        section.into_any_element()
     }
 
     fn feature_tag(&self, label: &'static str) -> AnyElement {
@@ -14549,6 +15472,8 @@ mod tests {
         press_keys(cx, "tab");
         assert_focused_label(cx, "Refresh repository");
         press_keys(cx, "tab");
+        assert_focused_label(cx, "Browse for repository folder");
+        press_keys(cx, "tab");
         assert_focused_label(cx, "New branch name");
         cx.simulate_input("b");
         cx.run_until_parked();
@@ -14657,6 +15582,8 @@ mod tests {
             "bc",
             "Shift+Tab should return to the branch-name input"
         );
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Browse for repository folder");
         press_keys(cx, "shift-tab");
         assert_focused_label(cx, "Refresh repository");
         press_keys(cx, "shift-tab");
@@ -16796,5 +17723,428 @@ mod tests {
         assert!(error.is_none());
         assert!(status.contains("Removed"));
         assert_focused_label(cx, "Open repository");
+    }
+
+    #[gpui::test]
+    async fn recent_repository_alias_can_be_saved_cancelled_and_cleared_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let path_label = repository.path().to_string_lossy().into_owned();
+        let rename_label = format!("Rename repository alias: {path_label}");
+        let save_label = format!("Save repository alias: {path_label}");
+        let cancel_label = format!("Cancel repository alias edit: {path_label}");
+        let mut registry = Registry::open_in_memory().expect("in-memory registry");
+        let record = registry
+            .add_repository(repository.path())
+            .expect("register repository");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        // Start from the keyboard and save with Enter. Registry normalization
+        // trims the value, and focus returns to the row's Rename action.
+        tab_until(cx, &rename_label);
+        activate_with_key(cx, "enter");
+        assert_eq!(
+            app_state(&app, cx, |app| app.alias_editor_target),
+            Some(record.id)
+        );
+        assert_focused_label(cx, "Repository alias");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.alias_value.read(cx).clone()),
+            ""
+        );
+        cx.simulate_input("  Work notes  ");
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.alias_value.read(cx).clone()),
+            "  Work notes  "
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        let (target, alias, error, status) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.alias_editor_target,
+                registry
+                    .get_repository(record.id)
+                    .expect("read repository")
+                    .expect("repository remains saved")
+                    .alias,
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert_eq!(target, None);
+        assert_eq!(alias, Some("Work notes".to_owned()));
+        assert!(error.is_none());
+        assert!(status.contains("Saved"));
+        assert_eq!(
+            app_state(&app, cx, |app| recent_repository_title(
+                &app.recent_repositories[0]
+            )),
+            "Work notes"
+        );
+        assert_focused_label(cx, &rename_label);
+
+        // Re-entering prefills the saved alias. Cancel discards typed changes
+        // and restores focus without updating the registry.
+        activate_with_key(cx, "enter");
+        assert_focused_label(cx, "Repository alias");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.alias_value.read(cx).clone()),
+            "Work notes"
+        );
+        cx.simulate_input("draft");
+        cx.run_until_parked();
+        tab_until(cx, &cancel_label);
+        activate_with_key(cx, "space");
+        cx.run_until_parked();
+        let (target, alias, error) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.alias_editor_target,
+                registry
+                    .get_repository(record.id)
+                    .expect("read repository")
+                    .expect("repository remains saved")
+                    .alias,
+                app.error.clone(),
+            )
+        });
+        assert_eq!(target, None);
+        assert_eq!(alias, Some("Work notes".to_owned()));
+        assert!(error.is_none());
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.alias_value.read(cx).clone()),
+            ""
+        );
+        assert_focused_label(cx, &rename_label);
+
+        // Clear the field and activate Save alias with Space. An empty alias
+        // is stored as None and the folder name becomes the display title.
+        activate_with_key(cx, "enter");
+        assert_focused_label(cx, "Repository alias");
+        press_keys(cx, "ctrl-a");
+        press_keys(cx, "backspace");
+        assert_eq!(
+            app.read_with(cx, |app, cx| app.alias_value.read(cx).clone()),
+            ""
+        );
+        tab_until(cx, &save_label);
+        activate_with_key(cx, "space");
+        cx.run_until_parked();
+        let (target, alias, error, status) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.alias_editor_target,
+                registry
+                    .get_repository(record.id)
+                    .expect("read repository")
+                    .expect("repository remains saved")
+                    .alias,
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert_eq!(target, None);
+        assert_eq!(alias, None);
+        assert!(error.is_none());
+        assert!(status.contains("Cleared"));
+        let expected_title = repository
+            .path()
+            .file_name()
+            .expect("temporary repository folder name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            app_state(&app, cx, |app| recent_repository_title(
+                &app.recent_repositories[0]
+            )),
+            expected_title
+        );
+        assert_focused_label(cx, &rename_label);
+    }
+
+    #[gpui::test]
+    async fn browse_repository_folder_uses_native_picker_and_opens_selected_repository_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let path_label = repository.path().to_string_lossy().into_owned();
+        let (app, cx) = add_app(cx);
+        app.update(cx, |app, cx| {
+            app.path_value.update(cx, |value, cx| {
+                *value = "keep-this-path".into();
+                cx.notify();
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        tab_until(cx, "Browse for repository folder");
+        assert_focused_label(cx, "Browse for repository folder");
+        activate_with_key(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        assert!(app_state(&app, cx, |app| app.repository_picker_open));
+        let description = {
+            let tree = accessibility_tree(cx);
+            let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+            let node = accessibility_node(nodes, "Browse for repository folder");
+            assert_eq!(node["aria"]["role"], "Button");
+            node["aria"]["description"]
+                .as_str()
+                .expect("an open folder chooser should disable Browse with a reason")
+                .to_owned()
+        };
+        assert!(description.contains("folder chooser"));
+
+        // A second activation while the chooser is open must not enqueue a
+        // second dialog; one response must clear the pending prompt state.
+        activate_with_key(cx, "enter");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(!options.files);
+            assert!(options.directories);
+            assert!(!options.multiple);
+            assert!(options.prompt.is_some());
+            None
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.did_prompt_for_paths(),
+            "a second activation must not leave another chooser pending"
+        );
+        let path_text = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        let (picker_open, repository_open, error, status) = app_state(&app, cx, |app| {
+            (
+                app.repository_picker_open,
+                app.repository.is_some(),
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert!(!picker_open);
+        assert!(!repository_open);
+        assert!(error.is_none());
+        assert_eq!(status, "Folder selection cancelled.");
+        assert_eq!(
+            path_text, "keep-this-path",
+            "cancelling the chooser must leave the typed path untouched"
+        );
+        assert_focused_label(cx, "Browse for repository folder");
+
+        activate_with_key(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        let selected = repository.path().to_path_buf();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(!options.files);
+            assert!(options.directories);
+            assert!(!options.multiple);
+            Some(vec![selected])
+        });
+        cx.run_until_parked();
+        assert_idle(&app, cx);
+
+        let path_text = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        let (view, error, picker_open) = app_state(&app, cx, |app| {
+            (
+                app.repository.clone(),
+                app.error.clone(),
+                app.repository_picker_open,
+            )
+        });
+        assert!(error.is_none(), "folder selection open failed: {error:?}");
+        assert!(!picker_open);
+        assert_eq!(path_text, path_label);
+        assert_eq!(
+            Path::new(&view.expect("selected folder should open").root_path),
+            repository.path()
+        );
+        assert_focused_label(cx, "Browse for repository folder");
+    }
+
+    #[gpui::test]
+    async fn registry_backup_restore_cancel_and_confirm_work_via_gpui(cx: &mut TestAppContext) {
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        let registry_path = state_dir.path().join("registry.sqlite3");
+        let backup_path = state_dir.path().join("registry-backup.sqlite3");
+        let repo_a = state_dir.path().join("alpha");
+        let repo_b = state_dir.path().join("beta");
+        fs::create_dir_all(&repo_a).expect("create alpha repository path");
+        fs::create_dir_all(&repo_b).expect("create beta repository path");
+
+        let mut registry = Registry::open(&registry_path).expect("open live registry");
+        let a = registry.add_repository(&repo_a).expect("register alpha");
+        registry
+            .set_repository_alias(a.id, Some("Before backup"))
+            .expect("alias alpha");
+        registry
+            .set_preference("ui.theme", "dark")
+            .expect("set theme");
+        registry
+            .set_preference(REGISTRY_LAST_REPOSITORY_KEY, &a.id.to_string())
+            .expect("set last repository");
+        let expected_records = registry.list_repositories().expect("snapshot records");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        // Back up through the save dialog started by the welcome action.
+        tab_until(cx, "Back up registry");
+        activate_with_key(cx, "enter");
+        assert!(cx.did_prompt_for_new_path());
+        let chosen_backup = backup_path.clone();
+        cx.simulate_new_path_selection(move |directory| {
+            assert!(
+                directory.is_dir(),
+                "the save dialog should start in an existing directory"
+            );
+            Some(chosen_backup)
+        });
+        cx.run_until_parked();
+        assert!(backup_path.is_file());
+        let (error, dialog_open, status) = app_state(&app, cx, |app| {
+            (
+                app.error.clone(),
+                app.registry_backup_dialog_open,
+                app.status_message.clone(),
+            )
+        });
+        assert!(error.is_none());
+        assert!(!dialog_open);
+        assert!(status.contains("Saved registry backup"));
+        assert_focused_label(cx, "Back up registry");
+        let snapshot = Registry::open(&backup_path).expect("reopen backup");
+        assert_eq!(
+            snapshot
+                .get_repository(a.id)
+                .expect("read alpha from backup")
+                .expect("alpha in backup")
+                .alias
+                .as_deref(),
+            Some("Before backup")
+        );
+        assert_eq!(
+            snapshot
+                .get_preference("ui.theme")
+                .expect("read theme from backup")
+                .as_deref(),
+            Some("dark")
+        );
+        drop(snapshot);
+
+        // Change the live registry so restoration has an observable effect.
+        app.update(cx, |app, cx| {
+            let registry = app.registry.as_mut().expect("registry is attached");
+            let b = registry
+                .add_repository(&repo_b)
+                .expect("register beta in live registry");
+            registry
+                .set_repository_alias(b.id, Some("After backup"))
+                .expect("alias beta");
+            registry
+                .set_preference("ui.theme", "light")
+                .expect("change theme");
+            registry
+                .set_preference(REGISTRY_LAST_REPOSITORY_KEY, &b.id.to_string())
+                .expect("change last repository");
+            app.refresh_recent_repositories()
+                .expect("refresh recent list after test mutation");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(app_state(&app, cx, |app| app.recent_repositories.len()), 2);
+
+        // Select a snapshot, then cancel the explicit overwrite confirmation.
+        tab_until(cx, "Restore registry backup");
+        activate_with_key(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        let chosen_backup = backup_path.clone();
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.files);
+            assert!(!options.directories);
+            assert!(!options.multiple);
+            Some(vec![chosen_backup])
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_registry_restore.clone()),
+            Some(backup_path.clone())
+        );
+        assert!(cx.debug_bounds("registry-restore-confirmation").is_some());
+        tab_until(cx, "Cancel registry restore");
+        activate_with_key(cx, "space");
+        cx.run_until_parked();
+        let (pending, records, theme, error) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.pending_registry_restore.clone(),
+                registry
+                    .list_repositories()
+                    .expect("list live repositories"),
+                registry
+                    .get_preference("ui.theme")
+                    .expect("read live theme"),
+                app.error.clone(),
+            )
+        });
+        assert_eq!(pending, None);
+        assert_eq!(records.len(), 2);
+        assert_eq!(theme.as_deref(), Some("light"));
+        assert!(error.is_none());
+        assert!(cx.debug_bounds("registry-restore-confirmation").is_none());
+        assert_focused_label(cx, "Restore registry backup");
+
+        // Select it again and confirm. The live handle returns to the snapshot's
+        // records and preferences, and the welcome list is refreshed.
+        activate_with_key(cx, "enter");
+        assert!(cx.did_prompt_for_paths());
+        let chosen_backup = backup_path.clone();
+        cx.simulate_path_prompt_response(move |_options| Some(vec![chosen_backup]));
+        cx.run_until_parked();
+        assert_eq!(
+            app_state(&app, cx, |app| app.pending_registry_restore.clone()),
+            Some(backup_path.clone())
+        );
+        tab_until(cx, "Confirm registry restore");
+        activate_with_key(cx, "enter");
+        cx.run_until_parked();
+
+        let (pending, records, theme, preference, error, status) = app_state(&app, cx, |app| {
+            let registry = app.registry.as_ref().expect("registry is attached");
+            (
+                app.pending_registry_restore.clone(),
+                registry
+                    .list_repositories()
+                    .expect("list restored repositories"),
+                registry
+                    .get_preference("ui.theme")
+                    .expect("read restored theme"),
+                registry
+                    .get_preference(REGISTRY_LAST_REPOSITORY_KEY)
+                    .expect("read restored last repository"),
+                app.error.clone(),
+                app.status_message.clone(),
+            )
+        });
+        assert_eq!(pending, None);
+        assert_eq!(records, expected_records);
+        assert_eq!(theme.as_deref(), Some("dark"));
+        assert_eq!(preference, Some(a.id.to_string()));
+        assert!(error.is_none());
+        assert!(status.contains("Restored the registry"));
+        assert_eq!(
+            app_state(&app, cx, |app| {
+                (
+                    app.recent_repositories.len(),
+                    app.recent_repositories[0].alias.clone(),
+                )
+            }),
+            (1, Some("Before backup".to_owned()))
+        );
+        assert!(cx.debug_bounds("registry-restore-confirmation").is_none());
+        assert_focused_label(cx, "Restore registry backup");
     }
 }

@@ -1085,3 +1085,173 @@ fn in_memory_registry_works_and_can_be_backed_up_to_a_file() {
         "open_in_memory must not create a database file"
     );
 }
+
+#[test]
+fn restore_from_replaces_live_registry_with_a_snapshot_and_stays_usable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live_path = db_path(&dir);
+    let backup_path = dir.path().join("backups").join("registry.sqlite3");
+    let repo_a = repo_path(&dir, "alpha");
+    let repo_b = repo_path(&dir, "beta");
+
+    let mut registry = Registry::open(&live_path).expect("open live registry");
+    let a = registry.add_repository(&repo_a).expect("add alpha");
+    registry
+        .set_repository_alias(a.id, Some("Before backup"))
+        .expect("set alias");
+    registry.touch_repository(a.id).expect("touch alpha");
+    registry
+        .set_preference("ui.theme", "dark")
+        .expect("set preference");
+    registry.backup_to(&backup_path).expect("write snapshot");
+    let expected_records = registry.list_repositories().expect("snapshot records");
+
+    let b = registry.add_repository(&repo_b).expect("add beta");
+    registry
+        .set_repository_alias(a.id, Some("After backup"))
+        .expect("change alias");
+    registry
+        .set_preference("ui.theme", "light")
+        .expect("change theme");
+    registry
+        .set_preference("extra.after_backup", "remove-me")
+        .expect("add preference");
+    registry.touch_repository(b.id).expect("touch beta");
+    assert_eq!(
+        registry.list_repositories().expect("mutated records").len(),
+        2
+    );
+
+    registry
+        .restore_from(&backup_path)
+        .expect("restore the snapshot into the live registry");
+
+    assert_eq!(
+        registry.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
+    assert_eq!(
+        registry.list_repositories().expect("restored records"),
+        expected_records
+    );
+    assert_eq!(
+        registry
+            .get_repository(a.id)
+            .expect("get alpha")
+            .expect("alpha exists")
+            .alias
+            .as_deref(),
+        Some("Before backup")
+    );
+    assert_eq!(
+        registry
+            .get_preference("ui.theme")
+            .expect("get theme")
+            .as_deref(),
+        Some("dark")
+    );
+    assert_eq!(
+        registry
+            .get_preference("extra.after_backup")
+            .expect("get removed preference"),
+        None
+    );
+    assert!(matches!(
+        registry.restore_from(&live_path),
+        Err(RegistryError::RestoreFromSelf(_))
+    ));
+    assert!(matches!(
+        registry.restore_from(""),
+        Err(RegistryError::InvalidDatabasePath)
+    ));
+
+    // The restored live handle must still support ordinary writes.
+    registry
+        .set_preference("after.restore", "works")
+        .expect("write after restore");
+    assert_eq!(
+        registry
+            .get_preference("after.restore")
+            .expect("read after restore")
+            .as_deref(),
+        Some("works")
+    );
+}
+
+#[test]
+fn restore_from_rejects_invalid_snapshots_without_touching_live_state() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live_path = db_path(&dir);
+    let future_path = dir.path().join("future.sqlite3");
+    let malformed_path = dir.path().join("not-a-database.sqlite3");
+    let missing_tables_path = dir.path().join("missing-tables.sqlite3");
+
+    let mut registry = Registry::open(&live_path).expect("open live registry");
+    let record = registry
+        .add_repository(&repo_path(&dir, "alpha"))
+        .expect("add alpha");
+    registry
+        .set_repository_alias(record.id, Some("Live record"))
+        .expect("set alias");
+    registry
+        .set_preference("ui.theme", "dark")
+        .expect("set preference");
+    let expected_records = registry.list_repositories().expect("baseline records");
+
+    registry
+        .backup_to(&future_path)
+        .expect("create a valid snapshot to mutate");
+    {
+        let connection = raw_connection(&future_path);
+        connection
+            .pragma_update(None, "user_version", 99_i64)
+            .expect("mark snapshot as a future schema");
+    }
+    assert!(matches!(
+        registry.restore_from(&future_path),
+        Err(RegistryError::UnsupportedSchema {
+            found: 99,
+            supported
+        }) if supported == SCHEMA_VERSION
+    ));
+
+    fs::write(&malformed_path, "not a SQLite database").expect("write malformed snapshot");
+    assert!(matches!(
+        registry.restore_from(&malformed_path),
+        Err(RegistryError::Sqlite(_))
+    ));
+
+    {
+        let connection = raw_connection(&missing_tables_path);
+        connection
+            .pragma_update(None, "user_version", 1_i64)
+            .expect("claim current schema without tables");
+    }
+    assert!(matches!(
+        registry.restore_from(&missing_tables_path),
+        Err(RegistryError::Sqlite(_))
+    ));
+
+    assert_eq!(
+        registry
+            .list_repositories()
+            .expect("live records after failures"),
+        expected_records
+    );
+    assert_eq!(
+        registry
+            .get_repository(record.id)
+            .expect("get live record")
+            .expect("live record remains")
+            .alias
+            .as_deref(),
+        Some("Live record")
+    );
+    assert_eq!(
+        registry
+            .get_preference("ui.theme")
+            .expect("get live preference")
+            .as_deref(),
+        Some("dark")
+    );
+}

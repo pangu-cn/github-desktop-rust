@@ -48,8 +48,9 @@ HTML/CSS/JS 页面仍是原型层，继续维护 Tauri 命令、Node 工具链�
 - 桌面运行链中不再包含 WebView、Tauri、Electron、Node、HTML/CSS/JS 或 TypeScript。
 - GPUI 与图形/字体相关依赖使首次编译产物和编译时间明显大于原 Tauri 原型；这是
   原生 GPU 渲染工具链的代价。
-- 目前没有安装器、打包/签名、自动更新、原生菜单、单实例、文件对话框等发布能力；
-  它们需要另行按 GPUI/平台 API 设计，ADR-0001 中的 Tauri 插件选型不再适用。
+- 目前仍没有安装器、打包/签名、自动更新、原生菜单、单实例等发布能力；仓库目录
+  选择已接入 GPUI 原生文件夹选择器（见后续进展）。其余能力需要另行按 GPUI/平台
+  API 设计，ADR-0001 中的 Tauri 插件选型不再适用。
 - 文本编辑当前支持焦点、光标、插入、删除、Home/End/方向键、粘贴与 IME 输入桥，
   尚未实现文本选区、Shift+方向键选择、剪切/复制、撤销/重做和鼠标定位光标。
 - 仓库路径、提交信息等输入的可访问性语义和全键盘焦点遍历尚未系统验收。
@@ -170,13 +171,12 @@ empty Keep/Stop；GPUI 测试覆盖编辑器打开/取消、动作循环含 Squa
 Break 与 Exec、本地校验、重排（含 keyed Exec 输入随行移动）、启动、Reword/Edit
 暂停链、Squash 与 Fixup -c 消息编辑完成、todo Break 继续与 Exec 成功/失败。
 后续进展（2027-01-01）：文本编辑器已补齐选区（Shift+方向键/点击、鼠标拖动）、鼠标定位、双击按 Unicode 词边界选词、三击选整行（含行终止符）、按行 Home/End、Ctrl/Cmd+Home/End 文档首尾、Up/Down 首选列、Ctrl/Cmd+A、复制/剪切/选区感知粘贴、撤销/重做（每编辑器 256 步，外部更新清空历史）与平台 `EntityInputHandler`/IME 桥；共用 Editor 同样服务冲突编辑、提交信息、路径/分支、Exec 与 rebase 消息。多行编辑器通过 ScrollHandle 将光标行最小滚动到视口内（含输入新行后的跟随，覆盖冲突编辑器、提交信息和 rebase 消息）；IME marked range 按行、按字节范围拆成多个 TextRun，仅组合区段带下划线（由真实 GPUI prepaint 测试覆盖，真实中文 IME 尚未人工验证）。
-工作区 48 个非 diff 可点击控件已接入稳定 FocusHandle、role/label/state、Tab/Shift+Tab 与 Enter/Space；文件/分支/历史行是 ListItem 且暴露 selected，toggle/radio/tab 有相应状态。GPUI 0.3 无 `aria_disabled` setter，禁用控件仍可聚焦但不会执行动作，通过 `aria_description` 说明；diff 行复选框仍不作为 Tab stop，由 diff 键盘选择操作。GPUI 测试新增 6 个全应用键盘/可访问性用例。新增 `ghd_infra::registry` SQLite 层（版本 1/事务迁移、仓库登记/别名/最近排序、偏好读写、备份、Windows 路径去重）并已接入 DesktopApp：启动打开应用数据目录的 `registry.sqlite3`，无显式路径时恢复并自动打开最近仓库，成功打开登记/touch 并写 `ui.last_repository`，失败仍可打开但显示 `registry_unavailable`。欢迎页新增最近仓库列表：按最近活跃顺序显示别名或文件夹名与路径，缺失目录标记并拒绝打开，Open/Remove 支持 Tab/Enter/Space；移除当前偏好记录时清除偏好，并为打开/移除做焦点交接；另注册窗口级 on_focus_lost，聚焦控件因卸载消失时回到常驻顶栏动作（有仓库 Refresh repository，否则 Open repository），Discard 取消/确认由 GPUI 测试覆盖。别名编辑和备份/恢复 UI 尚未暴露，`expected_revision` 未改。
-真实窗口 UIA 验证：2027-01-01 启动当前构建后，UIA 可见 Repository path、Open/Refresh 按钮、分支/文件/历史 ListItem 与 role/selected 状态；Invoke Open 真实打开当前仓库，window 定向 Tab 把焦点从 Open 移到 Refresh，SelectionItem.Select 切换分支/文件和 diff。另验证全新应用数据目录经 UIA Open 写入 schema v1 的 registry/偏好后，关闭重开无需点击 Open 即自动恢复 Branches/Changed files，随后清理测试数据目录。截图仍返回 `WINDOW_CHANGED`；真实中文 IME、实体屏幕阅读器、鼠标拖选/剪贴板人工验证仍未完成。CI 最近三次运行全部在 Checkout 失败：SHA-256 仓库与 `actions/checkout@v4` 不兼容，workflow 已升级到 v7.0.1，待下次 push 后验证。
-`cargo test --workspace` 共 222 个测试通过（desktop 87 个，其中 64 GPUI；application 8、contracts 4、domain 2、infra 单元 30、真实仓库集成 75、SQLite 集成 15、doc test 1），fmt/clippy 通过，`cargo build -p ghd-desktop` 通过。
+工作区 49 个非 diff 可点击控件已接入稳定 FocusHandle、role/label/state、Tab/Shift+Tab 与 Enter/Space；文件/分支/历史行是 ListItem 且暴露 selected，toggle/radio/tab 有相应状态。GPUI 0.3 无 `aria_disabled` setter，禁用控件仍可聚焦但不会执行动作，通过 `aria_description` 说明；diff 行复选框仍不作为 Tab stop，由 diff 键盘选择操作。GPUI 测试新增 6 个全应用键盘/可访问性用例。新增 `ghd_infra::registry` SQLite 层（版本 1/事务迁移、仓库登记/别名/最近排序、偏好读写、备份、Windows 路径去重）并已接入 DesktopApp：启动打开应用数据目录的 `registry.sqlite3`，无显式路径时恢复并自动打开最近仓库，成功打开登记/touch 并写 `ui.last_repository`，失败仍可打开但显示 `registry_unavailable`。欢迎页新增最近仓库列表：按最近活跃顺序显示别名或文件夹名与路径，缺失目录标记并拒绝打开，Open/Remove 支持 Tab/Enter/Space；Rename 打开内联别名编辑器（预填、Enter/Save 保存并 trim、Cancel 不改动、空值清除、焦点回 Rename）；移除当前偏好记录时清除偏好，并为打开/移除做焦点交接；另注册窗口级 on_focus_lost，聚焦控件因卸载消失时回到常驻顶栏动作（有仓库 Refresh repository，否则 Open repository），Discard 取消/确认由 GPUI 测试覆盖。顶栏 Browse… 是 Refresh 之后的 Tab stop，打开 GPUI 原生目录选择器（单选目录）并沿用 Open 流程；取消保留当前路径，待响应时阻止重复对话框，非 Unicode 路径或对话框错误给出提示。该入口仅经 GPUI 模拟响应测试，实际系统对话框未人工验证。欢迎页 REGISTRY BACKUPS 已接入原生保存/选择对话框与恢复确认：`backup_to` 写快照，`restore_from` 先只读校验当前 schema/表结构再经 SQLite backup 覆盖当前连接；Cancel 不改动，Confirm 后刷新最近仓库，校验失败不修改当前库（仅接受当前 schema）。这些原生文件对话框仅经 GPUI 模拟响应测试，实际系统对话框未人工验证。`expected_revision` 未改。
+真实窗口 UIA 验证：2027-01-01 启动当前构建后，UIA 可见 Repository path、Open/Refresh 按钮、分支/文件/历史 ListItem 与 role/selected 状态；Invoke Open 真实打开当前仓库，window 定向 Tab 把焦点从 Open 移到 Refresh，SelectionItem.Select 切换分支/文件和 diff。另验证全新应用数据目录经 UIA Open 写入 schema v1 的 registry/偏好后，关闭重开无需点击 Open 即自动恢复 Branches/Changed files，随后清理测试数据目录。截图仍返回 `WINDOW_CHANGED`；真实中文 IME、实体屏幕阅读器、鼠标拖选/剪贴板人工验证仍未完成。CI 最新 fd0628c 运行已通过 Checkout；Windows 的 fmt/clippy 通过但 `Test workspace` 退出 1，macOS 的 Format 通过但 `Lint` 退出 101，后续 Build 被跳过；需先获取失败日志或本地平台复现修复。
+`cargo test --workspace` 共 227 个测试通过（desktop 90 个，其中 67 GPUI；application 8、contracts 4、domain 2、infra 单元 30、真实仓库集成 75、SQLite 集成 17、doc test 1），fmt/clippy 通过，`cargo build -p ghd-desktop` 通过。
 
 尚未完成：
 
 - 真实中文 IME、实体屏幕阅读器播报与完整鼠标/键盘人工验证（截图仍受限）
-- SQLite registry 的别名编辑、备份/恢复等管理界面
 - todo 编辑器的 label/reset 等更多指令，以及 hooks 拒绝、并发请求
-- 原生菜单、文件对话框、单实例、安装/签名/更新等发布壳能力
+- 原生菜单、单实例、安装/签名/更新等发布壳能力（原生文件夹选择器及 registry 备份/恢复文件对话框已接入，实际系统对话框待人工验证）

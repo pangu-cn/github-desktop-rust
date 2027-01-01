@@ -82,7 +82,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Backup;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 /// Schema migration applied to a version-0 (new) database.
 ///
@@ -242,6 +242,10 @@ pub enum RegistryError {
     /// A backup destination resolved to the database that is currently open.
     #[error("backup destination must not be the open registry database: {}", .0.display())]
     BackupToSelf(PathBuf),
+
+    /// A restore source resolved to the database that is currently open.
+    #[error("restore snapshot must not be the open registry database: {}", .0.display())]
+    RestoreFromSelf(PathBuf),
 }
 
 impl fmt::Debug for Registry {
@@ -636,6 +640,58 @@ impl Registry {
         let mut destination_connection = Connection::open(destination)?;
         destination_connection.busy_timeout(Duration::from_secs(5))?;
         let backup = Backup::new(&self.connection, &mut destination_connection)?;
+        backup.run_to_completion(5, Duration::from_millis(25), None)?;
+        Ok(())
+    }
+
+    /// Replaces this registry's repositories, aliases, preferences and schema version with
+    /// a snapshot created by [`Registry::backup_to`].
+    ///
+    /// The source is opened read-only and validated before the live connection is touched:
+    /// its `user_version` must equal [`SCHEMA_VERSION`] and the required repository and
+    /// preference columns must be readable. The copy then uses SQLite's online backup API.
+    /// The live registry keeps the same database path and connection.
+    ///
+    /// Restoring from the database this handle was opened from is refused with
+    /// [`RegistryError::RestoreFromSelf`] (symlinks are resolved; hard links are not detected).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegistryError::InvalidDatabasePath`] for an empty source,
+    /// [`RegistryError::RestoreFromSelf`] when the source is this open database,
+    /// [`RegistryError::UnsupportedSchema`] when the snapshot is from another schema version,
+    /// and [`RegistryError::Sqlite`] if the snapshot cannot be opened, validated or copied.
+    pub fn restore_from(&mut self, source: impl AsRef<Path>) -> Result<(), RegistryError> {
+        let source = source.as_ref();
+        if source.as_os_str().is_empty() {
+            return Err(RegistryError::InvalidDatabasePath);
+        }
+        if let Some(destination) = self.path.as_deref()
+            && paths_resolve_to_same_file(source, destination)
+        {
+            return Err(RegistryError::RestoreFromSelf(source.to_path_buf()));
+        }
+
+        let source_connection =
+            Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let found: i64 =
+            source_connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if found != i64::from(SCHEMA_VERSION) {
+            return Err(RegistryError::UnsupportedSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let mut repositories = source_connection.prepare(
+            "SELECT id, path, path_key, alias, added_at, last_opened_at, added_seq, last_opened_seq \
+             FROM repositories LIMIT 0",
+        )?;
+        let _ = repositories.query([])?.next()?;
+        let mut preferences =
+            source_connection.prepare("SELECT key, value FROM preferences LIMIT 0")?;
+        let _ = preferences.query([])?.next()?;
+
+        let backup = Backup::new(&source_connection, &mut self.connection)?;
         backup.run_to_completion(5, Duration::from_millis(25), None)?;
         Ok(())
     }

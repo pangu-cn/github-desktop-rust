@@ -38,9 +38,12 @@ The text fields support selection, copy/cut/paste, undo/redo, per-line Home/End
 and mouse caret placement; Tab/Shift+Tab and Enter/Space operate the focusable
 buttons and selectable file, branch, and history rows. When an action unmounts
 the focused control, focus recovers to a persistent top-bar action.
-The app also keeps a local SQLite repository registry, lists recently opened
-repositories on the welcome page with missing-folder handling and removal, and
-reopens the last repository when it starts without a command-line path.
+The top bar also offers Browse… to select a repository folder with the native
+system chooser. The app keeps a local SQLite repository registry, lists recently
+opened repositories on the welcome page with alias editing, missing-folder
+handling and removal, and reopens the last repository when it starts without a
+command-line path. The welcome page can back up the registry to a SQLite file
+and restore a snapshot after explicit confirmation.
 
 There is **no WebView, Tauri, Electron, browser runtime, Node.js/npm toolchain,
 or TypeScript UI** in the desktop delivery path. The desktop binary, the view,

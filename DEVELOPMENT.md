@@ -258,25 +258,48 @@ or desktop automation. Covered flows:
   Remove clears the row and any matching `ui.last_repository` preference.
   Verify focus moves to the next row's Open button, or to the top-bar Open
   button after the list becomes empty.
+- On the recent-repositories list, activate Rename by keyboard and verify the
+  alias editor is prefilled and focused. Save a value with surrounding
+  whitespace using Enter, reopen it and cancel a modified draft, then clear the
+  field and use Save alias to restore the folder-name title. Verify the alias
+  survives reopening the registry, Save/Cancel focus returns to the row's
+  Rename action, and Cancel never changes the saved alias
+- Activate Browse for repository folder and verify the native chooser allows only
+  one directory. Cancel it and verify the typed path is unchanged; activate
+  Browse again while the chooser is pending and verify no second chooser opens.
+  Select a repository and verify the path is filled and the repository opens
+  while focus remains on Browse. While a chooser is pending, verify Open,
+  Refresh and Browse are disabled with an explanatory description
+- On the welcome page use Back up registry… to save a SQLite snapshot. Change the
+  live registry, then use Restore backup… and verify the confirmation names the
+  chosen file. Cancel must leave records, aliases, and preferences unchanged;
+  Confirm must restore the snapshot and refresh the recent list, with focus back
+  on Restore registry backup. Verify malformed, missing-table, or newer-schema
+  files show an error without changing the usable live registry
 
 The SQLite registry tests cover transactional migrations and rollback, reopen
 persistence, repository CRUD/duplicate path handling/alias/recent ordering,
-preference updates, backup snapshots, and schema secrecy. They are unit and
+preference updates, backup snapshots, snapshot restore and rejection of invalid snapshots, and schema secrecy. They are unit and
 integration tests in `ghd-infra`. The desktop opens this database at startup,
 restores the saved repository when it is still present, registers and touches
 repositories on successful opens, and shows a visible notice if storage fails.
 GPUI tests cover save/reopen, startup preference precedence, no-registry
 degradation, write-failure reporting, recent-list open with focus handoff,
 missing-path refusal/removal/preference cleanup, recent-list focus handoff,
-and window-level focus recovery after an inline confirmation unmounts. A
-recent-repository list is available on the welcome page; alias editing and
-backup/restore UI are not exposed yet.
+window-level focus recovery after an inline confirmation unmounts, inline
+alias saving/cancelling/clearing with focus return, simulated native folder
+selection (directory-only options, cancellation, duplicate-prompt guard and
+selected-folder open), and registry backup/restore with confirmation and
+cancellation. A recent-repository list, alias editing, and registry
+backup/restore are available on the welcome page.
 
 CI runs the same `cargo test --workspace` command on Windows and macOS. The
 repository uses SHA-256 object IDs, so the workflow uses
 `actions/checkout@v7.0.1`; earlier `v4` runs failed in Checkout before tests
-started. A run after this workflow change is still needed to verify Windows
-and macOS. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
+started. On the latest `fd0628c` run, Checkout passes on both runners, but
+Windows fails in `Test workspace` (exit 1) and macOS fails in `Lint` (exit 101),
+so the build steps are skipped. Reproduce and fix those two platform-specific
+failures before treating CI as a release gate. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
 Cargo mirror has a stale index and cannot resolve it, temporarily fetch from
 crates.io or update the mirror. A visible-desktop (non-headless) manual smoke
 and real IME composition are still separate follow-ups.
