@@ -16,7 +16,7 @@ use ghd_infra::registry::{Registry, RegistryError, RepositoryId, RepositoryRecor
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, KeyBinding,
     Render, ScrollHandle, StyleRefinement, Subscription, Window, WindowBounds, WindowOptions,
-    actions, div, prelude::*, px, rgb, size,
+    actions, deferred, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -40,7 +40,10 @@ actions!(
     ]
 );
 
-actions!(ghd_focus, [FocusNext, FocusPrevious]);
+actions!(
+    ghd_focus,
+    [FocusNext, FocusPrevious, CloseRepositorySwitcher]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffLineDirection {
@@ -75,6 +78,10 @@ fn recent_repository_remove_focus_key(id: RepositoryId) -> String {
 
 fn recent_repository_rename_focus_key(id: RepositoryId) -> String {
     format!("recent-rename:{id}")
+}
+
+fn repository_switcher_item_focus_key(id: RepositoryId) -> String {
+    format!("repository-switcher-open:{id}")
 }
 
 fn repository_alias_save_focus_key(id: RepositoryId) -> String {
@@ -208,6 +215,7 @@ struct DesktopApp {
 
     working: bool,
     repository_picker_open: bool,
+    repository_switcher_open: bool,
     registry_backup_dialog_open: bool,
     pending_registry_restore: Option<PathBuf>,
     writing: bool,
@@ -448,6 +456,7 @@ impl DesktopApp {
             diff_error: None,
             working: false,
             repository_picker_open: false,
+            repository_switcher_open: false,
             registry_backup_dialog_open: false,
             pending_registry_restore: None,
             writing: false,
@@ -477,6 +486,37 @@ impl DesktopApp {
         };
         self.recent_repositories = registry.list_repositories()?;
         Ok(())
+    }
+
+    /// Opens or closes the top-bar switcher. Opening rereads the registry so the
+    /// menu reflects the current most-recent order.
+    fn toggle_repository_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.working || self.repository_picker_open {
+            return;
+        }
+        if self.repository_switcher_open {
+            self.repository_switcher_open = false;
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.refresh_recent_repositories() {
+            self.error = Some(UiError::local(
+                "registry_unavailable",
+                format!("Could not read saved repositories: {error}"),
+                REGISTRY_UNAVAILABLE_RECOVERY,
+            ));
+            self.status_message = "Saved repositories could not be loaded.".into();
+        }
+        self.repository_switcher_open = true;
+        cx.notify();
+    }
+
+    fn close_repository_switcher(&mut self, cx: &mut Context<Self>) {
+        if !self.repository_switcher_open {
+            return;
+        }
+        self.repository_switcher_open = false;
+        cx.notify();
     }
 
     /// Records a successfully opened repository and makes it the startup
@@ -531,6 +571,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
+        self.repository_switcher_open = false;
         let Some(record) = self
             .recent_repositories
             .iter()
@@ -854,10 +895,18 @@ impl DesktopApp {
     /// created lazily on first render and kept for the lifetime of the app so
     /// that keyboard focus survives the next frame's rebuild of the view.
     fn action_focus(&self, key: &str, cx: &App) -> FocusHandle {
+        self.action_focus_with_index(key, cx, 0)
+    }
+
+    /// Returns a stable focus handle with an explicit tab index. The deferred
+    /// repository-switcher rows are inserted into GPUI's tab map at paint time,
+    /// after the rest of the window, so negative indexes keep them next to the
+    /// top-bar trigger in visual order.
+    fn action_focus_with_index(&self, key: &str, cx: &App, tab_index: isize) -> FocusHandle {
         self.control_focus
             .borrow_mut()
             .entry(key.to_owned())
-            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .or_insert_with(|| cx.focus_handle().tab_stop(true).tab_index(tab_index))
             .clone()
     }
 
@@ -967,6 +1016,7 @@ impl DesktopApp {
         if self.block_on_unsaved_conflict_draft("choose another repository folder", cx) {
             return;
         }
+        self.repository_switcher_open = false;
 
         let receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
@@ -1286,6 +1336,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
+        self.repository_switcher_open = false;
         if self.block_on_rebase_todo_plan("open another repository", cx) {
             return;
         }
@@ -4813,6 +4864,60 @@ impl DesktopApp {
             })
             .child("Browse…");
 
+        let switcher_enabled = !self.working && !self.repository_picker_open;
+        let switcher_open = self.repository_switcher_open;
+        let switcher_focus = self.action_focus_with_index("action:repository-switcher", cx, -2);
+        let switcher_description = if self.repository_picker_open {
+            "Disabled: finish or cancel the folder chooser first."
+        } else {
+            "Disabled: wait for the current repository operation to finish."
+        };
+        let mut repository_switcher = div()
+            .id("repository-switcher")
+            .debug_selector(|| "repository-switcher".into())
+            .relative()
+            .flex_none()
+            .key_context("RepositorySwitcher")
+            .on_action(cx.listener(|this, _: &CloseRepositorySwitcher, _, cx| {
+                this.close_repository_switcher(cx)
+            }))
+            .child(
+                div()
+                    .id("repository-switcher-trigger")
+                    .debug_selector(|| "repository-switcher-trigger".into())
+                    .h(px(30.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if switcher_open { ACCENT } else { BORDER }))
+                    .bg(rgb(if switcher_open { 0x16283f } else { PANEL_ALT }))
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(if switcher_enabled { TEXT } else { MUTED }))
+                    .when(switcher_enabled, |element| {
+                        element.cursor(CursorStyle::PointingHand)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_repository_switcher(cx)))
+                    .action_focus(&switcher_focus, gpui::Role::Button, "Choose repository")
+                    .aria_expanded(switcher_open)
+                    .when(!switcher_enabled, |element| {
+                        element.aria_description(switcher_description)
+                    })
+                    .child("REPOSITORY")
+                    .child(div().text_size(px(9.)).child(if switcher_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    })),
+            );
+        if switcher_open {
+            repository_switcher = repository_switcher
+                .child(deferred(self.render_repository_switcher_menu(cx)).with_priority(10));
+        }
+
         div()
             .flex_none()
             .h(px(62.))
@@ -4861,7 +4966,7 @@ impl DesktopApp {
                     ),
             )
             .child(div().flex_none().w(px(1.)).h(px(28.)).bg(rgb(BORDER)))
-            .child(muted_label("REPOSITORY"))
+            .child(repository_switcher)
             .child(path_input)
             .child(open_button)
             .child(refresh_button)
@@ -5398,6 +5503,123 @@ impl DesktopApp {
             panel = panel.child(self.render_registry_backups(cx));
         }
         panel.into_any_element()
+    }
+
+    /// The dropdown opened from the top-bar REPOSITORY button. It lists saved
+    /// repositories in registry order; choosing a row reuses the same open flow
+    /// as the welcome page's recent list.
+    fn render_repository_switcher_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.recent_repositories.len().max(1));
+        if self.recent_repositories.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("No previously opened repositories yet.")
+                    .into_any_element(),
+            );
+        } else {
+            for record in &self.recent_repositories {
+                let id = record.id;
+                let id_key = id.as_i64() as usize;
+                let title = recent_repository_title(record);
+                let path_label = record.path.to_string_lossy().into_owned();
+                let unavailable = !record.path.is_dir();
+                let disabled = self.working;
+                let label = format!("Switch to repository: {title} — {path_label}");
+                let description = if disabled {
+                    "Disabled: wait for the current repository operation to finish."
+                } else if unavailable {
+                    "Unavailable: the saved folder is missing or inaccessible."
+                } else {
+                    ""
+                };
+                let focus =
+                    self.action_focus_with_index(&repository_switcher_item_focus_key(id), cx, -1);
+                rows.push(
+                    div()
+                        .id(("repository-switcher-item", id_key))
+                        .debug_selector(move || format!("repository-switcher-item-{}", id.as_i64()))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(if unavailable { 0x5b2a2f } else { BORDER }))
+                        .bg(rgb(PANEL_ALT))
+                        .when(!disabled && !unavailable, |element| {
+                            element.cursor(CursorStyle::PointingHand)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_recent_repository(id, window, cx)
+                        }))
+                        .action_focus(&focus, gpui::Role::Button, label)
+                        .when(!description.is_empty(), |element| {
+                            element.aria_description(description)
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(if unavailable || disabled {
+                                            MUTED
+                                        } else {
+                                            TEXT
+                                        }))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(MUTED))
+                                        .child(path_label),
+                                )
+                                .when(unavailable, |element| {
+                                    element.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(RED))
+                                            .child("Folder not found"),
+                                    )
+                                }),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        div()
+            .id("repository-switcher-menu")
+            .debug_selector(|| "repository-switcher-menu".into())
+            .absolute()
+            .top(px(38.))
+            .left(px(0.))
+            .w(px(460.))
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .role(gpui::Role::List)
+            .aria_label("Previously opened repositories")
+            .children(rows)
+            .into_any_element()
     }
 
     fn render_recent_repositories(
@@ -9974,6 +10196,25 @@ impl Render for DesktopApp {
             root = root.child(self.render_body(window, cx));
         }
         root = root.child(self.render_status_bar());
+        if self.repository_switcher_open {
+            root = root.child(
+                deferred(
+                    div()
+                        .id("repository-switcher-backdrop")
+                        .debug_selector(|| "repository-switcher-backdrop".into())
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.close_repository_switcher(cx)),
+                        ),
+                )
+                .with_priority(5),
+            );
+        }
         root
     }
 }
@@ -10001,6 +10242,11 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-a", DiffLineSelectAll, Some("DiffLineSelection")),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
+        KeyBinding::new(
+            "escape",
+            CloseRepositorySwitcher,
+            Some("RepositorySwitcher"),
+        ),
     ]);
     // FocusNext/FocusPrevious are normally handled by the root view's
     // `on_action` handlers. When an activated control unmounts itself
@@ -15553,15 +15799,19 @@ mod tests {
         press_keys(cx, "tab");
         assert_focused_label(cx, "Commit staged changes");
         press_keys(cx, "tab");
+        assert_focused_label(cx, "Choose repository");
+        press_keys(cx, "tab");
         assert_focused_label(cx, "Repository path");
         cx.simulate_input("x");
         cx.run_until_parked();
         assert_eq!(
             app.read_with(cx, |app, cx| app.path_value.read(cx).clone()),
             format!("{path_before}x"),
-            "Tab from the commit button should wrap to the path input"
+            "Tab from the commit button should wrap through the repository switcher to the path input"
         );
 
+        press_keys(cx, "shift-tab");
+        assert_focused_label(cx, "Choose repository");
         press_keys(cx, "shift-tab");
         assert_focused_label(cx, "Commit staged changes");
         press_keys(cx, "shift-tab");
@@ -17645,6 +17895,177 @@ mod tests {
         assert!(records[0].last_opened_at.is_some());
         assert_eq!(records[0].alias.as_deref(), Some("Work notes"));
         assert_eq!(preference, Some(record.id.to_string()));
+    }
+
+    #[gpui::test]
+    async fn top_bar_repository_switcher_lists_and_opens_saved_repositories_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let alpha = GitFixture::new();
+        alpha.write("alpha.txt", "alpha\n");
+        alpha.commit("alpha");
+        let beta = GitFixture::new();
+        beta.write("beta.txt", "beta\n");
+        beta.commit("beta");
+        let alpha_path_label = alpha.path().to_string_lossy().into_owned();
+
+        let mut registry = Registry::open_in_memory().expect("in-memory registry");
+        let alpha_record = registry
+            .add_repository(alpha.path())
+            .expect("register alpha");
+        registry
+            .set_repository_alias(alpha_record.id, Some("Alpha notes"))
+            .expect("alias alpha");
+        let beta_record = registry.add_repository(beta.path()).expect("register beta");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        let trigger = accessibility_node(nodes, "Choose repository");
+        assert_eq!(trigger["aria"]["role"], "Button");
+        assert_eq!(
+            trigger["aria"]["expanded"], false,
+            "the closed switcher must not report itself as expanded"
+        );
+
+        click(cx, "repository-switcher-trigger");
+        cx.run_until_parked();
+        let menu_bounds = cx
+            .debug_bounds("repository-switcher-menu")
+            .expect("the repository switcher menu should open");
+        let trigger_bounds = cx
+            .debug_bounds("repository-switcher-trigger")
+            .expect("the repository switcher trigger");
+        assert!(
+            menu_bounds.top() >= trigger_bounds.bottom(),
+            "the menu should be positioned below its trigger"
+        );
+        let tree = accessibility_tree(cx);
+        let nodes = tree["nodes"].as_object().expect("accessibility nodes");
+        assert_eq!(
+            accessibility_node(nodes, "Choose repository")["aria"]["expanded"],
+            true
+        );
+        let alpha_label = format!("Switch to repository: Alpha notes — {alpha_path_label}");
+        assert_eq!(
+            accessibility_node(nodes, &alpha_label)["aria"]["role"],
+            "Button"
+        );
+
+        let alpha_selector = leaked_selector(
+            "repository-switcher-item",
+            alpha_record.id.as_i64() as usize,
+        );
+        let beta_selector =
+            leaked_selector("repository-switcher-item", beta_record.id.as_i64() as usize);
+        let alpha_bounds = cx.debug_bounds(alpha_selector).expect("alpha menu row");
+        let beta_bounds = cx.debug_bounds(beta_selector).expect("beta menu row");
+        assert!(
+            beta_bounds.top() < alpha_bounds.top(),
+            "the most recently added repository should be listed first"
+        );
+
+        click(cx, alpha_selector);
+        assert_idle(&app, cx);
+        let (view, error, switcher_open, recent) = app_state(&app, cx, |app| {
+            (
+                app.repository.clone(),
+                app.error.clone(),
+                app.repository_switcher_open,
+                app.recent_repositories.clone(),
+            )
+        });
+        let path_text = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        assert!(error.is_none(), "switcher open failed: {error:?}");
+        let view = view.expect("the chosen saved repository should open");
+        assert_same_canonical_path(
+            Path::new(&view.root_path),
+            alpha.path(),
+            "the switcher should open the chosen repository",
+        );
+        assert_eq!(path_text, alpha_path_label);
+        assert!(!switcher_open);
+        assert_eq!(cx.debug_bounds("repository-switcher-menu"), None);
+        assert_eq!(
+            recent.first().map(|record| record.id),
+            Some(alpha_record.id),
+            "the chosen repository should move to the front of the recent list"
+        );
+        assert_focused_label(cx, "Open repository");
+    }
+
+    #[gpui::test]
+    async fn repository_switcher_closes_without_changing_the_open_repository_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = modified_repository();
+        let head_before = repository.head_oid();
+        let (app, cx) = add_app(cx);
+        let opened = open_with_enter(&app, cx, repository.path());
+        assert_idle(&app, cx);
+        let opened_oid = opened.branch.oid.clone();
+        let path_before = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+
+        click(cx, "repository-switcher-trigger");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("repository-switcher-menu").is_some());
+        press_keys(cx, "escape");
+        assert!(!app_state(&app, cx, |app| app.repository_switcher_open));
+        assert_eq!(cx.debug_bounds("repository-switcher-menu"), None);
+
+        click(cx, "repository-switcher-trigger");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("repository-switcher-menu").is_some());
+        click(cx, "repository-switcher-backdrop");
+        cx.run_until_parked();
+        assert!(!app_state(&app, cx, |app| app.repository_switcher_open));
+        assert_eq!(cx.debug_bounds("repository-switcher-menu"), None);
+
+        let (view, error) = app_state(&app, cx, |app| (app.repository.clone(), app.error.clone()));
+        let path_after = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+        assert!(error.is_none());
+        assert_eq!(
+            view.expect("the open repository should remain").branch.oid,
+            opened_oid
+        );
+        assert_eq!(path_after, path_before);
+        assert_eq!(repository.head_oid(), head_before);
+    }
+
+    #[gpui::test]
+    async fn repository_switcher_is_keyboard_operable_via_gpui(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("keyboard.txt", "keyboard\n");
+        repository.commit("keyboard");
+        let path_label = repository.path().to_string_lossy().into_owned();
+        let title = repository
+            .path()
+            .file_name()
+            .expect("temporary repository folder name")
+            .to_string_lossy()
+            .into_owned();
+        let mut registry = Registry::open_in_memory().expect("in-memory registry");
+        registry
+            .add_repository(repository.path())
+            .expect("register repository");
+        let (app, cx) = add_app_with_registry(cx, String::new(), Some(registry));
+
+        tab_until(cx, "Choose repository");
+        activate_with_key(cx, "enter");
+        assert!(app_state(&app, cx, |app| app.repository_switcher_open));
+        assert_focused_label(cx, "Choose repository");
+
+        press_keys(cx, "tab");
+        let item_label = format!("Switch to repository: {title} — {path_label}");
+        assert_focused_label(cx, &item_label);
+        activate_with_key(cx, "enter");
+        assert_idle(&app, cx);
+
+        let (view, error) = app_state(&app, cx, |app| (app.repository.clone(), app.error.clone()));
+        assert!(error.is_none(), "keyboard switcher open failed: {error:?}");
+        assert!(view.is_some(), "the keyboard-chosen repository should open");
+        assert!(!app_state(&app, cx, |app| app.repository_switcher_open));
+        assert_focused_label(cx, "Open repository");
     }
 
     #[gpui::test]

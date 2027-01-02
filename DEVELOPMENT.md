@@ -276,6 +276,15 @@ or desktop automation. Covered flows:
   Confirm must restore the snapshot and refresh the recent list, with focus back
   on Restore registry backup. Verify malformed, missing-table, or newer-schema
   files show an error without changing the usable live registry
+- With at least two saved repositories, open the top-bar REPOSITORY switcher.
+  Verify the menu appears below the button in most-recent order, shows each
+  alias or folder name and path, and marks a missing folder. Choose a row and
+  verify that repository opens, the menu closes, and the chosen entry moves to
+  the front. Verify Escape and clicking outside close the menu without changing
+  the current repository or path, that the trigger reports expanded/collapsed
+  state, and that Tab/Enter reaches and chooses the menu rows. While the folder
+  chooser is pending, verify the trigger is disabled. With no saved
+  repositories, verify the menu shows its empty-state text and still closes
 
 The SQLite registry tests cover transactional migrations and rollback, reopen
 persistence, repository CRUD/duplicate path handling/alias/recent ordering,
@@ -289,8 +298,10 @@ missing-path refusal/removal/preference cleanup, recent-list focus handoff,
 window-level focus recovery after an inline confirmation unmounts, inline
 alias saving/cancelling/clearing with focus return, simulated native folder
 selection (directory-only options, cancellation, duplicate-prompt guard and
-selected-folder open), and registry backup/restore with confirmation and
-cancellation. A recent-repository list, alias editing, and registry
+selected-folder open), registry backup/restore with confirmation and
+cancellation, and the top-bar REPOSITORY switcher (recent ordering, opening a
+selection, Escape and backdrop close without changes, and keyboard Tab/Enter
+selection). A recent-repository list, alias editing, and registry
 backup/restore are available on the welcome page.
 
 CI runs the same `cargo test --workspace` command on Windows and macOS. The

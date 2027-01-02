@@ -39,7 +39,9 @@ and mouse caret placement; Tab/Shift+Tab and Enter/Space operate the focusable
 buttons and selectable file, branch, and history rows. When an action unmounts
 the focused control, focus recovers to a persistent top-bar action.
 The top bar also offers Browse… to select a repository folder with the native
-system chooser. The app keeps a local SQLite repository registry, lists recently
+system chooser. Beside the path field, the REPOSITORY button opens a dropdown
+of previously opened repositories for switching between them. The app keeps a
+local SQLite repository registry, lists recently
 opened repositories on the welcome page with alias editing, missing-folder
 handling and removal, and reopens the last repository when it starts without a
 command-line path. The welcome page can back up the registry to a SQLite file

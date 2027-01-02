@@ -14,7 +14,14 @@ and select **Open** (or press Enter while the path field is focused). Select
 **Browse…** to choose a repository folder in the native system chooser. A
 selected folder fills the path field and starts opening; cancelling leaves the
 current path unchanged. While the chooser is open, Open, Refresh, and Browse are
-disabled. Select a branch to browse its history and select a changed file to
+disabled. Beside the path field, the **REPOSITORY** button opens a dropdown of
+previously opened repositories in most-recent-first order, showing each entry's
+alias (when set) or folder name plus its path. Choosing an entry fills the
+path field and opens that repository. Entries whose folder is missing show
+**Folder not found** and report the unavailable-folder error when chosen.
+**Escape** or clicking outside the dropdown closes it without changing the
+current repository. The switcher is disabled while a folder chooser is open or
+a repository operation is running. Select a branch to browse its history and select a changed file to
 read its patch. Use
 **Stage** / **Unstage** on a file, then enter a commit message and select
 **Commit staged changes**; **Amend last commit** reuses the staged index (or
@@ -111,11 +118,13 @@ Include the paired change on that boundary or the whole hunk instead.
 
 **Tab** and **Shift+Tab** move focus through every currently rendered
 actionable control in visual order and wrap at the ends. This includes the
-repository path, Open/Refresh/Browse, branch controls and rows, visible rebase-todo
+**REPOSITORY** switcher button and its open menu rows, the repository path, Open/Refresh/Browse, branch controls and rows, visible rebase-todo
 controls, file rows and their Stage/Unstage/Discard/Mark resolved actions,
 history rows and Cherry-pick/Revert, diff side selectors, hunk controls, the
 diff area, commit message, Amend, Commit, and visible confirmations. Text
-inputs keep their caret and value when focus returns.
+inputs keep their caret and value when focus returns. Opening the switcher and
+moving through its rows works with Tab and Enter; Escape or clicking outside
+closes it without changing the open repository.
 
 If a focused control disappears because its action completes or its confirmation is
 cancelled, focus moves to a persistent top-bar action: **Refresh repository**
