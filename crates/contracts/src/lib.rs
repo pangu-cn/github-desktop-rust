@@ -10,7 +10,8 @@ use ghd_domain::{
     AheadBehind, BranchKind, BranchRef, BranchState, CombinedConflictDiff, CommitOutcome,
     CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent, DiffHunk, DiffLine,
     DiffLineKind, DiffLineSelection, FileChange, FileChangeKind, FileDiff, GitPath, RebasePause,
-    RebasePauseKind, RepositoryId, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
+    RebasePauseKind, RemoteFailureKind, RemoteOperation, RemoteProgress, RemoteProgressPhase,
+    RemoteSyncOutcome, RepositoryId, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -298,6 +299,136 @@ impl CommitResultView {
             repository,
         }
     }
+}
+
+/// A completed remote command as exposed to the shell/UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteOperationView {
+    Fetch,
+    Pull,
+    Push,
+}
+
+impl From<RemoteOperation> for RemoteOperationView {
+    fn from(operation: RemoteOperation) -> Self {
+        match operation {
+            RemoteOperation::Fetch => Self::Fetch,
+            RemoteOperation::Pull => Self::Pull,
+            RemoteOperation::Push => Self::Push,
+        }
+    }
+}
+
+/// Structured remote failure category. The stable machine code and recovery
+/// hint are attached to the application error; this view is for presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteFailureKindView {
+    Authentication,
+    Rejected,
+    Unreachable,
+    Other,
+}
+
+impl From<RemoteFailureKind> for RemoteFailureKindView {
+    fn from(kind: RemoteFailureKind) -> Self {
+        match kind {
+            RemoteFailureKind::Authentication => Self::Authentication,
+            RemoteFailureKind::Rejected => Self::Rejected,
+            RemoteFailureKind::Unreachable => Self::Unreachable,
+            RemoteFailureKind::Other => Self::Other,
+        }
+    }
+}
+
+/// A failed remote command without Rust error internals. `message` is the
+/// credential-redacted Git text and `exit_code` is absent when Git did not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFailureView {
+    pub operation: RemoteOperationView,
+    pub kind: RemoteFailureKindView,
+    pub exit_code: Option<i32>,
+    pub message: String,
+}
+
+/// Coarse phase vocabulary for a future streaming remote adapter. This slice
+/// does not emit intermediate progress; the outcome alone is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RemoteProgressPhaseView {
+    Connecting,
+    ReceivingObjects,
+    ResolvingDeltas,
+    WritingObjects,
+    UpdatingRefs,
+    Completed,
+}
+
+impl From<RemoteProgressPhase> for RemoteProgressPhaseView {
+    fn from(phase: RemoteProgressPhase) -> Self {
+        match phase {
+            RemoteProgressPhase::Connecting => Self::Connecting,
+            RemoteProgressPhase::ReceivingObjects => Self::ReceivingObjects,
+            RemoteProgressPhase::ResolvingDeltas => Self::ResolvingDeltas,
+            RemoteProgressPhase::WritingObjects => Self::WritingObjects,
+            RemoteProgressPhase::UpdatingRefs => Self::UpdatingRefs,
+            RemoteProgressPhase::Completed => Self::Completed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProgressView {
+    pub operation: RemoteOperationView,
+    pub phase: RemoteProgressPhaseView,
+    pub processed_objects: Option<u32>,
+    pub total_objects: Option<u32>,
+}
+
+impl RemoteProgressView {
+    pub fn from_progress(progress: &RemoteProgress) -> Self {
+        Self {
+            operation: progress.operation.into(),
+            phase: progress.phase.into(),
+            processed_objects: progress.processed_objects,
+            total_objects: progress.total_objects,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSyncOutcomeView {
+    pub operation: RemoteOperationView,
+    pub remote: Option<String>,
+    pub branch: Option<String>,
+    pub updated: bool,
+    pub summary: String,
+}
+
+impl RemoteSyncOutcomeView {
+    pub fn from_outcome(outcome: &RemoteSyncOutcome) -> Self {
+        Self {
+            operation: outcome.operation.into(),
+            remote: outcome.remote.clone(),
+            branch: outcome.branch.clone(),
+            updated: outcome.updated,
+            summary: outcome.summary.clone(),
+        }
+    }
+}
+
+/// Result of a remote operation. The embedded repository view is a fresh
+/// snapshot with a new revision for subsequent commands, matching
+/// [`CommitResultView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSyncResultView {
+    pub outcome: RemoteSyncOutcomeView,
+    pub repository: RepositoryView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -856,5 +987,60 @@ mod tests {
         assert!(view.line_selection_changes_no_newline_boundary(true, [deletion]));
         assert!(!view.line_selection_changes_no_newline_boundary(true, [addition]));
         assert!(!view.line_selection_changes_no_newline_boundary(true, [addition, deletion]));
+    }
+
+    #[test]
+    fn remote_outcome_error_and_progress_views_use_camel_case_on_the_wire() {
+        let outcome = RemoteSyncOutcome {
+            operation: RemoteOperation::Push,
+            remote: Some("origin".into()),
+            branch: Some("main".into()),
+            updated: true,
+            summary: " * [new branch]      main -> main".into(),
+        };
+        let view = RemoteSyncOutcomeView::from_outcome(&outcome);
+        let json = serde_json::to_value(&view).expect("outcome view must serialize");
+        assert_eq!(json["operation"], "push");
+        assert_eq!(json["remote"], "origin");
+        assert_eq!(json["branch"], "main");
+        assert_eq!(json["updated"], true);
+        assert_eq!(json["summary"], outcome.summary);
+
+        let failure = RemoteFailureView {
+            operation: RemoteOperationView::Pull,
+            kind: RemoteFailureKindView::Rejected,
+            exit_code: Some(128),
+            message: "fatal: Not possible to fast-forward, aborting.".into(),
+        };
+        let json = serde_json::to_value(&failure).expect("failure view must serialize");
+        assert_eq!(json["operation"], "pull");
+        assert_eq!(json["kind"], "rejected");
+        assert_eq!(json["exitCode"], 128);
+
+        let progress = RemoteProgress {
+            operation: RemoteOperation::Fetch,
+            phase: RemoteProgressPhase::ReceivingObjects,
+            processed_objects: Some(3),
+            total_objects: Some(10),
+        };
+        let view = RemoteProgressView::from_progress(&progress);
+        let json = serde_json::to_value(&view).expect("progress view must serialize");
+        assert_eq!(json["operation"], "fetch");
+        assert_eq!(json["phase"], "receivingObjects");
+        assert_eq!(json["processedObjects"], 3);
+        assert_eq!(json["totalObjects"], 10);
+
+        let result = RemoteSyncResultView {
+            outcome: RemoteSyncOutcomeView::from_outcome(&outcome),
+            repository: RepositoryView::from_snapshot(
+                &RepositoryId::new("repo-1"),
+                7,
+                &RepositoryRoot::new(r"C:\work\repo"),
+                &WorkingDirectoryStatus::default(),
+            ),
+        };
+        let json = serde_json::to_value(&result).expect("result view must serialize");
+        assert_eq!(json["outcome"]["operation"], "push");
+        assert_eq!(json["repository"]["revision"], 7);
     }
 }
