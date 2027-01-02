@@ -3,12 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use ghd_application::{GitEngine, GitError};
+use ghd_application::{GitEngine, GitError, RemoteSyncError};
 use ghd_domain::{
     BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, ConflictStageContent,
     DiffLineSelection, FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind,
-    RebaseTodoInstruction, RepositoryKey, RepositoryOperation, RepositoryRoot,
-    WorkingDirectoryStatus, contains_conflict_markers,
+    RebaseTodoInstruction, RemoteFailureKind, RemoteOperation, RemoteSyncOutcome, RepositoryKey,
+    RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus, contains_conflict_markers,
+    is_safe_remote_argument, is_safe_remote_branch_argument,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -19,6 +20,7 @@ use crate::{
         extract_hunks_patch, extract_lines_patch, parse_combined_diff, parse_unified_diff,
     },
     history_parser::parse_history,
+    remote_cli::{classify_remote_failure, sanitize_git_text, summarize_git_output},
     status_parser::parse_porcelain_v2,
 };
 
@@ -167,6 +169,75 @@ impl GitCliEngine {
             });
         }
         Ok(())
+    }
+
+    /// Run one remote Git command exactly once. The shared [`Self::command`]
+    /// helper is reused, so the inherited `GIT_*` overrides are removed,
+    /// `GIT_TERMINAL_PROMPT=0` and the `C` locale apply, the process is killed
+    /// if the future is dropped, and no console window is created on Windows.
+    ///
+    /// A non-zero exit becomes a structured [`RemoteSyncError`]. The raw
+    /// stderr is classified first and then credential-redacted for the
+    /// returned message; it is never logged or written anywhere by this
+    /// adapter, and the failed command is never retried.
+    async fn run_remote_command(
+        &self,
+        root: &RepositoryRoot,
+        operation: RemoteOperation,
+        args: &[&str],
+    ) -> Result<std::process::Output, RemoteSyncError> {
+        let mut command = self.command(root.as_path());
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().await.map_err(|source| RemoteSyncError {
+            operation,
+            kind: RemoteFailureKind::Other,
+            exit_code: None,
+            message: format!("could not run Git {}: {source}", operation.label()),
+        })?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        let raw_stderr = String::from_utf8_lossy(&output.stderr);
+        let kind = classify_remote_failure(&raw_stderr);
+        Err(RemoteSyncError {
+            operation,
+            kind,
+            exit_code: output.status.code(),
+            message: sanitize_git_text(&output.stderr),
+        })
+    }
+
+    /// Read-only snapshot of remote-tracking refs used to report whether a
+    /// fetch or push changed anything. `None` when the probe itself fails; the
+    /// caller then falls back to inspecting Git's standard output.
+    async fn remote_tracking_refs_snapshot(&self, root: &RepositoryRoot) -> Option<String> {
+        let mut command = self.command(root.as_path());
+        command.args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes",
+        ]);
+        let output = command.output().await.ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Read-only `HEAD` object id snapshot. `None` for an unborn branch or a
+    /// failed probe; pull uses its equality before/after to report an update.
+    async fn head_oid_snapshot(&self, root: &RepositoryRoot) -> Option<String> {
+        let mut command = self.command(root.as_path());
+        command.args(["rev-parse", "--verify", "-q", "HEAD"]);
+        let output = command.output().await.ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
     async fn rebase_remaining_needs_message_editor(
@@ -1150,6 +1221,107 @@ impl GitEngine for GitCliEngine {
 
         Ok(CommitOutcome { oid })
     }
+
+    async fn fetch(
+        &self,
+        root: &RepositoryRoot,
+        remote: &str,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        validate_fetch_arguments(remote, branch)?;
+        let before = self.remote_tracking_refs_snapshot(root).await;
+        let mut args = vec!["fetch", remote];
+        if let Some(branch) = branch {
+            args.push(branch);
+        }
+        // Exactly one Git command. There is no retry loop here or in the
+        // service; a failed fetch is reported to the caller.
+        let output = self
+            .run_remote_command(root, RemoteOperation::Fetch, &args)
+            .await?;
+        let after = self.remote_tracking_refs_snapshot(root).await;
+        let updated = match (before, after) {
+            (Some(before), Some(after)) => before != after,
+            _ => fetch_output_reports_update(&String::from_utf8_lossy(&output.stderr)),
+        };
+        Ok(RemoteSyncOutcome {
+            operation: RemoteOperation::Fetch,
+            remote: Some(remote.to_owned()),
+            branch: branch.map(str::to_owned),
+            updated,
+            summary: summarize_git_output(&output.stdout, &output.stderr),
+        })
+    }
+
+    async fn pull(
+        &self,
+        root: &RepositoryRoot,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        let (remote, branch) =
+            validate_upstream_or_explicit_arguments(RemoteOperation::Pull, remote, branch)?;
+        let before = self.head_oid_snapshot(root).await;
+        let mut args = vec!["pull", "--ff-only"];
+        if let (Some(remote), Some(branch)) = (remote, branch) {
+            args.push(remote);
+            args.push(branch);
+        }
+        // `--ff-only` makes a diverged branch fail (Rejected) instead of
+        // creating a merge commit. No merge, rebase, or editor runs here.
+        let output = self
+            .run_remote_command(root, RemoteOperation::Pull, &args)
+            .await?;
+        let after = self.head_oid_snapshot(root).await;
+        Ok(RemoteSyncOutcome {
+            operation: RemoteOperation::Pull,
+            remote: remote.map(str::to_owned),
+            branch: branch.map(str::to_owned),
+            updated: before != after,
+            summary: summarize_git_output(&output.stdout, &output.stderr),
+        })
+    }
+
+    async fn push(
+        &self,
+        root: &RepositoryRoot,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        let (remote, branch) =
+            validate_upstream_or_explicit_arguments(RemoteOperation::Push, remote, branch)?;
+        let before = self.remote_tracking_refs_snapshot(root).await;
+        let mut args = vec!["push"];
+        if let (Some(remote), Some(branch)) = (remote, branch) {
+            args.push(remote);
+            args.push(branch);
+        }
+        // No --force/--force-with-lease/--delete: a non-fast-forward update is
+        // refused by Git and reported as a Rejected failure. Exactly one
+        // attempt is made.
+        let output = self
+            .run_remote_command(root, RemoteOperation::Push, &args)
+            .await?;
+        let after = self.remote_tracking_refs_snapshot(root).await;
+        // Fetch and push summaries (and "Everything up-to-date") are printed on
+        // stderr by Git, so the fallback and summary must inspect both streams.
+        let summary = summarize_git_output(&output.stdout, &output.stderr);
+        let summary_lower = summary.to_ascii_lowercase();
+        let updated = match (before, after) {
+            (Some(before), Some(after)) if before != after => true,
+            // A remote given as a URL has no local remote-tracking ref. Git's
+            // success output still distinguishes a ref update from
+            // "Everything up-to-date".
+            _ => !summary_lower.contains("everything up-to-date") && summary.contains("->"),
+        };
+        Ok(RemoteSyncOutcome {
+            operation: RemoteOperation::Push,
+            remote: remote.map(str::to_owned),
+            branch: branch.map(str::to_owned),
+            updated,
+            summary,
+        })
+    }
 }
 
 struct UnmergedStageEntry {
@@ -1195,6 +1367,67 @@ fn parse_unmerged_stage_entries(stdout: &[u8]) -> Result<Vec<UnmergedStageEntry>
         });
     }
     Ok(entries)
+}
+
+fn remote_argument_error(operation: RemoteOperation, field: &str) -> RemoteSyncError {
+    RemoteSyncError {
+        operation,
+        kind: RemoteFailureKind::Other,
+        exit_code: None,
+        message: format!("invalid remote target ({field}); no Git command was run"),
+    }
+}
+
+/// Adapter-side argument check for `fetch`, which always names a remote and may
+/// optionally limit the fetch to one branch.
+fn validate_fetch_arguments(remote: &str, branch: Option<&str>) -> Result<(), RemoteSyncError> {
+    if !is_safe_remote_argument(remote) {
+        return Err(remote_argument_error(RemoteOperation::Fetch, "remote"));
+    }
+    if let Some(branch) = branch
+        && !is_safe_remote_branch_argument(branch)
+    {
+        return Err(remote_argument_error(RemoteOperation::Fetch, "branch"));
+    }
+    Ok(())
+}
+
+/// Adapter-side argument check for pull/push: an explicit
+/// `(Some(remote), Some(branch))` pair, or `(None, None)` for the configured
+/// upstream. The application validates first; this keeps direct port callers
+/// from injecting option-like values or half-specified targets.
+fn validate_upstream_or_explicit_arguments<'a>(
+    operation: RemoteOperation,
+    remote: Option<&'a str>,
+    branch: Option<&'a str>,
+) -> Result<(Option<&'a str>, Option<&'a str>), RemoteSyncError> {
+    match (remote, branch) {
+        (Some(remote), Some(branch)) => {
+            if !is_safe_remote_argument(remote) {
+                return Err(remote_argument_error(operation, "remote"));
+            }
+            if !is_safe_remote_branch_argument(branch) {
+                return Err(remote_argument_error(operation, "branch"));
+            }
+            Ok((Some(remote), Some(branch)))
+        }
+        (None, None) => Ok((None, None)),
+        _ => Err(RemoteSyncError {
+            operation,
+            kind: RemoteFailureKind::Other,
+            exit_code: None,
+            message: "remote and branch must be provided together; no Git command was run".into(),
+        }),
+    }
+}
+
+/// Fallback for reporting whether a fetch updated anything when the
+/// remote-tracking snapshot probe is unavailable. Git prints the ref update
+/// line (on stderr) with `->`; the up-to-date explicit-branch fetch only prints
+/// the `FETCH_HEAD` line, which is excluded.
+fn fetch_output_reports_update(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.contains("->") && !line.contains("FETCH_HEAD"))
 }
 
 async fn read_stdout(mut command: Command, operation: &'static str) -> Result<Vec<u8>, GitError> {

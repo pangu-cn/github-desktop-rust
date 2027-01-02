@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use ghd_domain::{
     BranchRef, CommitOutcome, CommitSummary, ConflictDetails, ConflictStage, DiffLineSelection,
-    FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebaseTodoInstruction, RepositoryKey,
-    RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
+    FileDiff, GitPath, RebaseEmptyMode, RebasePause, RebaseTodoInstruction, RemoteOperation,
+    RemoteSyncOutcome, RepositoryKey, RepositoryOperation, RepositoryRoot, WorkingDirectoryStatus,
 };
 use std::path::Path;
 
-use crate::GitError;
+use crate::{GitError, RemoteSyncError};
 
 /// Outbound boundary for local Git behavior.
 ///
@@ -284,4 +284,51 @@ pub trait GitEngine: Send + Sync {
         message: &str,
         amend: bool,
     ) -> Result<CommitOutcome, GitError>;
+
+    /// Fetch from a remote, optionally limiting the fetch to one branch.
+    ///
+    /// `remote` is a remote name or URL and is passed as one argv entry, never
+    /// through a shell. Implementations must run at most one Git command, must
+    /// not retry on failure, and must classify failures into
+    /// [`RemoteSyncError`]. The default implementation returns an unsupported
+    /// `Other` failure so existing local-only engines remain source compatible.
+    async fn fetch(
+        &self,
+        _root: &RepositoryRoot,
+        _remote: &str,
+        _branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        Err(RemoteSyncError::unsupported(RemoteOperation::Fetch))
+    }
+
+    /// Pull into the current branch with fast-forward only.
+    ///
+    /// `(Some(remote), Some(branch))` selects an explicit remote branch;
+    /// `(None, None)` asks Git to use the current branch's configured upstream.
+    /// Any other combination is invalid. Implementations must never create a
+    /// merge commit, must run at most one Git command, and must not retry.
+    async fn pull(
+        &self,
+        _root: &RepositoryRoot,
+        _remote: Option<&str>,
+        _branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        Err(RemoteSyncError::unsupported(RemoteOperation::Pull))
+    }
+
+    /// Push a local branch to a remote branch.
+    ///
+    /// `(Some(remote), Some(branch))` pushes the named local branch to the
+    /// same-named remote branch; `(None, None)` asks Git to push the current
+    /// branch to its configured upstream. Any other combination is invalid.
+    /// Implementations must never force-push and must run at most one Git
+    /// command without retrying a failure.
+    async fn push(
+        &self,
+        _root: &RepositoryRoot,
+        _remote: Option<&str>,
+        _branch: Option<&str>,
+    ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+        Err(RemoteSyncError::unsupported(RemoteOperation::Push))
+    }
 }

@@ -9,6 +9,7 @@ mod conflict;
 mod diff;
 mod history;
 mod rebase;
+mod remote;
 mod repository;
 mod status;
 
@@ -20,6 +21,10 @@ pub use conflict::{
 pub use diff::{DiffHunk, DiffLine, DiffLineKind, DiffLineSelection, FileDiff};
 pub use history::{CommitOutcome, CommitSummary};
 pub use rebase::{RebaseTodoAction, RebaseTodoInstruction};
+pub use remote::{
+    RemoteFailureKind, RemoteOperation, RemoteProgress, RemoteProgressPhase, RemoteSyncOutcome,
+    is_safe_remote_argument, is_safe_remote_branch_argument, remote_embeds_url_credentials,
+};
 pub use repository::{GitPath, RepositoryId, RepositoryKey, RepositoryRoot};
 pub use status::{
     AheadBehind, BranchState, FileChange, FileChangeKind, RebaseEmptyMode, RebasePause,

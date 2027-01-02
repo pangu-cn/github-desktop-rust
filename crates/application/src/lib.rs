@@ -9,6 +9,6 @@ mod ports;
 mod service;
 
 pub use coordinator::{RepositoryCoordinator, RepositoryWriteGuard};
-pub use error::{AppError, GitError};
+pub use error::{AppError, GitError, RemoteSyncError};
 pub use ports::GitEngine;
 pub use service::RepositoryService;

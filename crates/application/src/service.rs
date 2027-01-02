@@ -4,12 +4,13 @@ use std::sync::{Arc, RwLock};
 
 use ghd_contracts::{
     BranchRefView, CommitResultView, CommitSummaryView, ConflictDetailsView, ConflictStageViewKind,
-    DiffLineKindView, FileDiffView, RebasePauseView, RepositoryOperationView, RepositoryView,
+    DiffLineKindView, FileDiffView, RebasePauseView, RemoteSyncOutcomeView, RemoteSyncResultView,
+    RepositoryOperationView, RepositoryView,
 };
 use ghd_domain::{
     BranchKind, BranchRef, CommitSummary, ConflictStage, DiffLineSelection, FileChange,
     FileChangeKind, GitPath, RebaseEmptyMode, RebasePause, RebasePauseKind, RebaseTodoAction,
-    RebaseTodoInstruction, RepositoryId, RepositoryOperation, RepositoryRoot,
+    RebaseTodoInstruction, RemoteSyncOutcome, RepositoryId, RepositoryOperation, RepositoryRoot,
     WorkingDirectoryStatus,
 };
 use uuid::Uuid;
@@ -1696,6 +1697,135 @@ impl RepositoryService {
         Ok(CommitResultView::new(&outcome, repository))
     }
 
+    /// Fetch from `remote`, optionally limiting the fetch to one remote branch.
+    ///
+    /// The guard rejects a stale revision before Git runs. The adapter makes
+    /// exactly one attempt; a failure is returned as a structured
+    /// [`crate::RemoteSyncError`] and never replayed. On success the returned
+    /// repository view is a fresh snapshot with a new revision.
+    pub async fn fetch_remote(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        remote: &str,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncResultView, AppError> {
+        validate_remote_argument(remote)?;
+        if let Some(branch) = branch {
+            validate_branch_name(branch)?;
+        }
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        let outcome = self.engine.fetch(&context.root, remote, branch).await?;
+        self.finish_remote_sync(&context, outcome).await
+    }
+
+    /// Pull a remote branch into the current local branch using fast-forward
+    /// only.
+    ///
+    /// `(Some(remote), Some(branch))` selects an explicit remote branch and
+    /// `(None, None)` uses the current branch's configured upstream. A branch
+    /// that has diverged fails with a `Rejected` remote error instead of
+    /// creating a merge commit; the application never retries the command.
+    /// A detached HEAD, an unborn branch, or a paused Git operation is
+    /// rejected locally before Git runs.
+    pub async fn pull_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncResultView, AppError> {
+        validate_remote_sync_target(remote, branch)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if context.status.branch.unborn {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "create a first commit before pulling".into(),
+            });
+        }
+        if context.status.branch.detached {
+            return Err(AppError::InvalidInput {
+                field: "branch",
+                message: "check out a local branch before pulling".into(),
+            });
+        }
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "pull"));
+        }
+        let outcome = self.engine.pull(&context.root, remote, branch).await?;
+        self.finish_remote_sync(&context, outcome).await
+    }
+
+    /// Push a local branch to a remote branch without force.
+    ///
+    /// `(Some(remote), Some(branch))` pushes the named local branch to the
+    /// same-named remote branch; `(None, None)` pushes the current branch to
+    /// its configured upstream. A missing upstream, a non-fast-forward
+    /// rejection, or an authentication failure is returned by Git as a
+    /// structured remote error and the command is never replayed. The
+    /// application never passes `--force` or `--force-with-lease`.
+    pub async fn push_branch(
+        &self,
+        repository_id: &str,
+        expected_revision: u32,
+        remote: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<RemoteSyncResultView, AppError> {
+        validate_remote_sync_target(remote, branch)?;
+        let context = self
+            .lock_and_validate(repository_id, expected_revision)
+            .await?;
+        if let Some(operation) = self.engine.operation_state(&context.root).await? {
+            return Err(operation_in_progress_error(operation, "push"));
+        }
+        match (remote, branch) {
+            (Some(_), Some(branch)) => {
+                let branches = self.engine.branches(&context.root).await?;
+                if !branches.iter().any(|candidate| {
+                    candidate.kind == BranchKind::Local && candidate.name == branch
+                }) {
+                    return Err(AppError::InvalidInput {
+                        field: "branch",
+                        message: "the local branch no longer exists; refresh and try again".into(),
+                    });
+                }
+            }
+            (None, None) => {
+                if context.status.branch.unborn {
+                    return Err(AppError::InvalidInput {
+                        field: "branch",
+                        message: "create a first commit before pushing".into(),
+                    });
+                }
+                if context.status.branch.detached {
+                    return Err(AppError::InvalidInput {
+                        field: "branch",
+                        message: "check out a local branch before pushing".into(),
+                    });
+                }
+            }
+            _ => unreachable!("the remote target was validated above"),
+        }
+        let outcome = self.engine.push(&context.root, remote, branch).await?;
+        self.finish_remote_sync(&context, outcome).await
+    }
+
+    async fn finish_remote_sync(
+        &self,
+        context: &WriteContext,
+        outcome: RemoteSyncOutcome,
+    ) -> Result<RemoteSyncResultView, AppError> {
+        let repository = self.publish_snapshot(&context.id, &context.root).await?;
+        Ok(RemoteSyncResultView {
+            outcome: RemoteSyncOutcomeView::from_outcome(&outcome),
+            repository,
+        })
+    }
+
     async fn lock_and_validate(
         &self,
         repository_id: &str,
@@ -1862,6 +1992,40 @@ fn validate_revision(revision: &str) -> Result<(), AppError> {
         });
     }
     Ok(())
+}
+
+fn validate_remote_argument(remote: &str) -> Result<(), AppError> {
+    if ghd_domain::is_safe_remote_argument(remote) {
+        return Ok(());
+    }
+    let message = if ghd_domain::remote_embeds_url_credentials(remote) {
+        "remote URLs must not embed credentials; configure an SSH key or a credential helper instead"
+    } else {
+        "remote must be a non-empty remote name or URL without an option prefix or control characters"
+    };
+    Err(AppError::InvalidInput {
+        field: "remote",
+        message: message.into(),
+    })
+}
+
+/// A pull or push target is either a fully explicit `(remote, branch)` pair or
+/// `(None, None)`, which asks Git to use the current branch's configured
+/// upstream. A half-specified target is rejected before any write guard or Git
+/// command; `fetch_remote` takes an explicit remote separately.
+fn validate_remote_sync_target(remote: Option<&str>, branch: Option<&str>) -> Result<(), AppError> {
+    match (remote, branch) {
+        (Some(remote), Some(branch)) => {
+            validate_remote_argument(remote)?;
+            validate_branch_name(branch)
+        }
+        (None, None) => Ok(()),
+        _ => Err(AppError::InvalidInput {
+            field: "remote",
+            message: "provide both remote and branch, or neither to use the current branch's configured upstream"
+                .into(),
+        }),
+    }
 }
 
 fn validate_commit_oid(oid: &str) -> Result<(), AppError> {
@@ -2133,11 +2297,11 @@ mod tests {
     use async_trait::async_trait;
     use ghd_domain::{
         BranchKind, BranchRef, BranchState, CommitOutcome, CommitSummary, DiffHunk, DiffLine,
-        DiffLineKind, FileDiff, RepositoryKey,
+        DiffLineKind, FileDiff, RemoteFailureKind, RemoteOperation, RepositoryKey,
     };
     use std::path::PathBuf;
 
-    use crate::GitError;
+    use crate::{GitError, RemoteSyncError};
 
     struct FakeGitEngine {
         root: RepositoryRoot,
@@ -2145,6 +2309,27 @@ mod tests {
         branches: Vec<BranchRef>,
         history: Vec<CommitSummary>,
         diff: FileDiff,
+        paused_operation: Option<RepositoryOperation>,
+        remote_result: Result<RemoteSyncOutcome, RemoteSyncError>,
+        remote_calls: Arc<std::sync::Mutex<Vec<RemoteCall>>>,
+    }
+
+    /// Identifies one call made through a remote port method so tests can prove
+    /// that a single use case reaches the adapter exactly once.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RemoteCall {
+        operation: RemoteOperation,
+        remote: Option<String>,
+        branch: Option<String>,
+    }
+
+    impl FakeGitEngine {
+        fn record_remote(&self, call: RemoteCall) {
+            self.remote_calls
+                .lock()
+                .expect("remote call log lock")
+                .push(call);
+        }
     }
 
     #[async_trait]
@@ -2270,7 +2455,7 @@ mod tests {
             &self,
             _root: &RepositoryRoot,
         ) -> Result<Option<RepositoryOperation>, GitError> {
-            Ok(None)
+            Ok(self.paused_operation)
         }
 
         async fn merge_branch(&self, _root: &RepositoryRoot, _name: &str) -> Result<(), GitError> {
@@ -2387,6 +2572,48 @@ mod tests {
                 oid: "1111111111111111111111111111111111111111".into(),
             })
         }
+
+        async fn fetch(
+            &self,
+            _root: &RepositoryRoot,
+            remote: &str,
+            branch: Option<&str>,
+        ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+            self.record_remote(RemoteCall {
+                operation: RemoteOperation::Fetch,
+                remote: Some(remote.to_owned()),
+                branch: branch.map(str::to_owned),
+            });
+            self.remote_result.clone()
+        }
+
+        async fn pull(
+            &self,
+            _root: &RepositoryRoot,
+            remote: Option<&str>,
+            branch: Option<&str>,
+        ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+            self.record_remote(RemoteCall {
+                operation: RemoteOperation::Pull,
+                remote: remote.map(str::to_owned),
+                branch: branch.map(str::to_owned),
+            });
+            self.remote_result.clone()
+        }
+
+        async fn push(
+            &self,
+            _root: &RepositoryRoot,
+            remote: Option<&str>,
+            branch: Option<&str>,
+        ) -> Result<RemoteSyncOutcome, RemoteSyncError> {
+            self.record_remote(RemoteCall {
+                operation: RemoteOperation::Push,
+                remote: remote.map(str::to_owned),
+                branch: branch.map(str::to_owned),
+            });
+            self.remote_result.clone()
+        }
     }
 
     fn fake_service(root_path: PathBuf) -> RepositoryService {
@@ -2412,6 +2639,15 @@ mod tests {
             branches,
             history,
             diff,
+            paused_operation: None,
+            remote_result: Ok(RemoteSyncOutcome {
+                operation: RemoteOperation::Fetch,
+                remote: None,
+                branch: None,
+                updated: false,
+                summary: String::new(),
+            }),
+            remote_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
 
         RepositoryService::new(Arc::new(engine))
@@ -2612,5 +2848,439 @@ mod tests {
         assert_eq!(message_error.code(), "invalid_input");
         assert_eq!(stage_error.code(), "invalid_input");
         assert_eq!(discard_error.code(), "invalid_input");
+    }
+
+    fn remote_branch(name: &str) -> BranchRef {
+        BranchRef {
+            name: name.into(),
+            full_name: format!("refs/heads/{name}"),
+            target_oid: "1111111111111111111111111111111111111111".into(),
+            upstream: None,
+            is_head: name == "main",
+            kind: BranchKind::Local,
+        }
+    }
+
+    fn status_for_remote(
+        head: Option<&str>,
+        upstream: Option<&str>,
+        detached: bool,
+        unborn: bool,
+    ) -> WorkingDirectoryStatus {
+        WorkingDirectoryStatus {
+            branch: BranchState {
+                head: head.map(str::to_owned),
+                upstream: upstream.map(str::to_owned),
+                detached,
+                unborn,
+                ..BranchState::default()
+            },
+            files: vec![],
+        }
+    }
+
+    fn remote_service(
+        root_path: PathBuf,
+        status: WorkingDirectoryStatus,
+        branches: Vec<BranchRef>,
+        paused_operation: Option<RepositoryOperation>,
+        remote_result: Result<RemoteSyncOutcome, RemoteSyncError>,
+    ) -> (RepositoryService, Arc<std::sync::Mutex<Vec<RemoteCall>>>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = FakeGitEngine {
+            root: RepositoryRoot::new(root_path),
+            status,
+            branches,
+            history: vec![],
+            diff: FileDiff::default(),
+            paused_operation,
+            remote_result,
+            remote_calls: Arc::clone(&calls),
+        };
+        (RepositoryService::new(Arc::new(engine)), calls)
+    }
+
+    fn recorded_calls(calls: &Arc<std::sync::Mutex<Vec<RemoteCall>>>) -> Vec<RemoteCall> {
+        calls.lock().expect("remote call log lock").clone()
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_uses_the_explicit_target_and_publishes_a_new_revision() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let outcome = RemoteSyncOutcome {
+            operation: RemoteOperation::Fetch,
+            remote: Some("origin".into()),
+            branch: Some("main".into()),
+            updated: true,
+            summary: "abc..def  main -> origin/main".into(),
+        };
+        let (service, calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), Some("origin/main"), false, false),
+            vec![remote_branch("main")],
+            None,
+            Ok(outcome),
+        );
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let result = service
+            .fetch_remote(
+                &opened.repository_id,
+                opened.revision,
+                "origin",
+                Some("main"),
+            )
+            .await
+            .expect("fetch");
+
+        assert_eq!(
+            result.outcome.operation,
+            ghd_contracts::RemoteOperationView::Fetch
+        );
+        assert_eq!(result.outcome.remote.as_deref(), Some("origin"));
+        assert_eq!(result.outcome.branch.as_deref(), Some("main"));
+        assert!(result.outcome.updated);
+        assert_eq!(result.outcome.summary, "abc..def  main -> origin/main");
+        assert_eq!(result.repository.revision, opened.revision + 1);
+        assert_eq!(
+            recorded_calls(&calls),
+            vec![RemoteCall {
+                operation: RemoteOperation::Fetch,
+                remote: Some("origin".into()),
+                branch: Some("main".into()),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_authentication_failure_is_structured_and_attempted_once() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let failure = RemoteSyncError {
+            operation: RemoteOperation::Push,
+            kind: RemoteFailureKind::Authentication,
+            exit_code: Some(128),
+            message: "fatal: Authentication failed for 'https://example.invalid/repo.git/'".into(),
+        };
+        let (service, calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), Some("origin/main"), false, false),
+            vec![remote_branch("main")],
+            None,
+            Err(failure),
+        );
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let error = service
+            .push_branch(
+                &opened.repository_id,
+                opened.revision,
+                Some("origin"),
+                Some("main"),
+            )
+            .await
+            .expect_err("authentication must fail");
+        assert_eq!(error.code(), "remote_authentication_failed");
+        assert_eq!(
+            error.recovery(),
+            Some("Check that your SSH key or credential is available to Git, then try again.")
+        );
+        assert!(error.to_string().contains("Git push failed (exit 128)"));
+        assert!(
+            error
+                .to_string()
+                .contains("Authentication failed for 'https://example.invalid/repo.git/'")
+        );
+        let AppError::Remote(remote) = &error else {
+            panic!("expected a structured remote error");
+        };
+        assert_eq!(remote.kind, RemoteFailureKind::Authentication);
+        let view = remote.to_view();
+        assert_eq!(
+            view.kind,
+            ghd_contracts::RemoteFailureKindView::Authentication
+        );
+        assert_eq!(view.exit_code, Some(128));
+        assert_eq!(
+            recorded_calls(&calls),
+            vec![RemoteCall {
+                operation: RemoteOperation::Push,
+                remote: Some("origin".into()),
+                branch: Some("main".into()),
+            }]
+        );
+
+        // The failed write is not replayed: a refresh reads the real repository
+        // state and no additional adapter call happens.
+        let refreshed = service
+            .get_repository_view(&opened.repository_id)
+            .await
+            .expect("refresh after failure");
+        assert_eq!(refreshed.revision, opened.revision + 1);
+        assert_eq!(recorded_calls(&calls).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remote_inputs_are_validated_before_any_adapter_call() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let (service, calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), Some("origin/main"), false, false),
+            vec![remote_branch("main")],
+            None,
+            Ok(RemoteSyncOutcome {
+                operation: RemoteOperation::Fetch,
+                remote: None,
+                branch: None,
+                updated: false,
+                summary: String::new(),
+            }),
+        );
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let credential = service
+            .fetch_remote(
+                &opened.repository_id,
+                opened.revision,
+                "https://alice:pw@example.invalid/repo.git",
+                None,
+            )
+            .await
+            .expect_err("credential-bearing URL must be rejected");
+        let half_target = service
+            .pull_branch(&opened.repository_id, opened.revision, Some("origin"), None)
+            .await
+            .expect_err("half target must be rejected");
+        let option_remote = service
+            .fetch_remote(
+                &opened.repository_id,
+                opened.revision,
+                "--upload-pack=evil",
+                None,
+            )
+            .await
+            .expect_err("option-like remote must be rejected");
+        let option_branch = service
+            .fetch_remote(
+                &opened.repository_id,
+                opened.revision,
+                "origin",
+                Some("--all"),
+            )
+            .await
+            .expect_err("option-like branch must be rejected");
+        let missing_branch = service
+            .push_branch(
+                &opened.repository_id,
+                opened.revision,
+                Some("origin"),
+                Some("missing-branch"),
+            )
+            .await
+            .expect_err("unknown local branch must be rejected");
+
+        for error in [
+            &credential,
+            &half_target,
+            &option_remote,
+            &option_branch,
+            &missing_branch,
+        ] {
+            assert_eq!(error.code(), "invalid_input");
+            assert!(matches!(error, AppError::InvalidInput { .. }));
+        }
+        assert!(
+            credential
+                .to_string()
+                .contains("must not embed credentials")
+        );
+        assert!(recorded_calls(&calls).is_empty());
+
+        let refreshed = service
+            .get_repository_view(&opened.repository_id)
+            .await
+            .expect("refresh view");
+        let stale = service
+            .fetch_remote(&opened.repository_id, opened.revision, "origin", None)
+            .await
+            .expect_err("stale revision must be rejected");
+        assert_eq!(stale.code(), "stale_state");
+        assert_eq!(refreshed.revision, opened.revision + 1);
+        assert!(recorded_calls(&calls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_pull_and_push_guard_branch_state_and_paused_operations() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let outcome = RemoteSyncOutcome {
+            operation: RemoteOperation::Pull,
+            remote: Some("origin".into()),
+            branch: Some("main".into()),
+            updated: false,
+            summary: String::new(),
+        };
+
+        // A detached HEAD cannot pull or push by upstream.
+        let (detached_service, detached_calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(None, None, true, false),
+            vec![],
+            None,
+            Ok(outcome.clone()),
+        );
+        let detached = detached_service
+            .open_repository(directory.path())
+            .await
+            .expect("open detached");
+        assert_eq!(
+            detached_service
+                .pull_branch(
+                    &detached.repository_id,
+                    detached.revision,
+                    Some("origin"),
+                    Some("main")
+                )
+                .await
+                .expect_err("detached pull must be rejected")
+                .code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            detached_service
+                .push_branch(&detached.repository_id, detached.revision, None, None)
+                .await
+                .expect_err("detached upstream push must be rejected")
+                .code(),
+            "invalid_input"
+        );
+        assert!(recorded_calls(&detached_calls).is_empty());
+
+        // An unborn branch has nothing to pull or push yet.
+        let (unborn_service, unborn_calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), None, false, true),
+            vec![],
+            None,
+            Ok(outcome),
+        );
+        let unborn = unborn_service
+            .open_repository(directory.path())
+            .await
+            .expect("open unborn");
+        assert_eq!(
+            unborn_service
+                .pull_branch(&unborn.repository_id, unborn.revision, None, None)
+                .await
+                .expect_err("unborn pull must be rejected")
+                .code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            unborn_service
+                .push_branch(&unborn.repository_id, unborn.revision, None, None)
+                .await
+                .expect_err("unborn push must be rejected")
+                .code(),
+            "invalid_input"
+        );
+        assert!(recorded_calls(&unborn_calls).is_empty());
+
+        // A paused merge blocks pull/push but read-only fetch may still run.
+        let (paused_service, paused_calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), Some("origin/main"), false, false),
+            vec![remote_branch("main")],
+            Some(RepositoryOperation::Merge),
+            Ok(RemoteSyncOutcome {
+                operation: RemoteOperation::Fetch,
+                remote: Some("origin".into()),
+                branch: None,
+                updated: true,
+                summary: "fetched".into(),
+            }),
+        );
+        let paused = paused_service
+            .open_repository(directory.path())
+            .await
+            .expect("open paused");
+        let pull_error = paused_service
+            .pull_branch(
+                &paused.repository_id,
+                paused.revision,
+                Some("origin"),
+                Some("main"),
+            )
+            .await
+            .expect_err("pull during merge must be rejected");
+        assert_eq!(pull_error.code(), "invalid_input");
+        assert!(pull_error.to_string().contains("merge"));
+        let push_error = paused_service
+            .push_branch(
+                &paused.repository_id,
+                paused.revision,
+                Some("origin"),
+                Some("main"),
+            )
+            .await
+            .expect_err("push during merge must be rejected");
+        assert_eq!(push_error.code(), "invalid_input");
+        assert!(recorded_calls(&paused_calls).is_empty());
+        let fetched = paused_service
+            .fetch_remote(&paused.repository_id, paused.revision, "origin", None)
+            .await
+            .expect("fetch during a paused merge is allowed");
+        assert_eq!(fetched.repository.revision, paused.revision + 1);
+        assert_eq!(
+            recorded_calls(&paused_calls),
+            vec![RemoteCall {
+                operation: RemoteOperation::Fetch,
+                remote: Some("origin".into()),
+                branch: None,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_upstream_mode_passes_no_target_and_surfaces_git_classification() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let (service, calls) = remote_service(
+            directory.path().to_path_buf(),
+            status_for_remote(Some("main"), None, false, false),
+            vec![remote_branch("main")],
+            None,
+            Err(RemoteSyncError {
+                operation: RemoteOperation::Pull,
+                kind: RemoteFailureKind::Other,
+                exit_code: Some(1),
+                message: "There is no tracking information for the current branch.".into(),
+            }),
+        );
+        let opened = service
+            .open_repository(directory.path())
+            .await
+            .expect("open repository");
+
+        let error = service
+            .pull_branch(&opened.repository_id, opened.revision, None, None)
+            .await
+            .expect_err("missing upstream must fail");
+        assert_eq!(error.code(), "remote_command_failed");
+        assert!(error.to_string().contains("no tracking information"));
+        assert_eq!(
+            recorded_calls(&calls),
+            vec![RemoteCall {
+                operation: RemoteOperation::Pull,
+                remote: None,
+                branch: None,
+            }]
+        );
     }
 }
