@@ -300,6 +300,14 @@ impl PendingOperationControl {
             Self::Quit(_) => "quit",
         }
     }
+
+    fn action_label_text(self) -> &'static str {
+        match self {
+            Self::Abort(_) => t("operation.action.abort"),
+            Self::Skip(_) => t("operation.action.skip"),
+            Self::Quit(_) => t("operation.action.quit"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,8 +409,7 @@ impl DesktopApp {
                 .is_some_and(|pending| pending.text != *value.read(cx))
             {
                 this.pending_conflict_save = None;
-                this.status_message =
-                    "The conflict draft changed; review it and select Save changes again.".into();
+                this.status_message = t("conflict.editor.draft_changed_status").into();
             }
             cx.notify();
         });
@@ -1024,11 +1031,10 @@ impl DesktopApp {
         }
         self.error = Some(UiError::local(
             "invalid_input",
-            format!("unsaved conflict edits must be saved or discarded before you {action}"),
-            "Select Save changes in the conflict editor to write the draft, or select Discard draft first.",
+            tf("guard.unsaved.message", &[("action", action)]),
+            t("guard.unsaved.recovery"),
         ));
-        self.status_message =
-            format!("Unsaved conflict edits. Save or discard the draft before you {action}.");
+        self.status_message = tf("guard.unsaved.status", &[("action", action)]);
         cx.notify();
         true
     }
@@ -1039,10 +1045,10 @@ impl DesktopApp {
         }
         self.error = Some(UiError::local(
             "invalid_input",
-            format!("finish or cancel the interactive rebase plan before you {action}"),
-            "Select Start interactive rebase or Cancel in the plan editor first.",
+            tf("guard.rebase_plan.message", &[("action", action)]),
+            t("guard.rebase_plan.recovery"),
         ));
-        self.status_message = "Finish or cancel the interactive rebase plan first.".into();
+        self.status_message = t("guard.rebase_plan.status").into();
         cx.notify();
         true
     }
@@ -1055,10 +1061,10 @@ impl DesktopApp {
         if self.working || self.repository_picker_open {
             return;
         }
-        if self.block_on_rebase_todo_plan("choose another repository folder", cx) {
+        if self.block_on_rebase_todo_plan(t("guard.action.choose_repository_folder"), cx) {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("choose another repository folder", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.choose_repository_folder"), cx) {
             return;
         }
         self.repository_switcher_open = false;
@@ -1382,10 +1388,10 @@ impl DesktopApp {
             return;
         }
         self.repository_switcher_open = false;
-        if self.block_on_rebase_todo_plan("open another repository", cx) {
+        if self.block_on_rebase_todo_plan(t("guard.action.open_another_repository"), cx) {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("open another repository", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.open_another_repository"), cx) {
             return;
         }
         let path = self.path_value.read(cx).trim().to_owned();
@@ -1460,10 +1466,10 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_rebase_todo_plan("refresh the repository", cx) {
+        if self.block_on_rebase_todo_plan(t("guard.action.refresh_repository"), cx) {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("refresh the repository", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.refresh_repository"), cx) {
             return;
         }
         if self.repository.is_none() {
@@ -1698,7 +1704,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("switch to another file", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.switch_file"), cx) {
             return;
         }
         let Some(view) = self.repository.as_ref() else {
@@ -1724,7 +1730,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("switch diff sides", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.switch_diff_side"), cx) {
             return;
         }
         let Some(view) = self.repository.as_ref() else {
@@ -2739,9 +2745,12 @@ impl DesktopApp {
             branch_full_name: full_name,
             empty_mode: self.rebase_empty_mode,
         });
-        self.status_message = format!(
-            "Review the confirmation before rebasing onto {target_name} with {}.",
-            rebase_empty_mode_label(self.rebase_empty_mode)
+        self.status_message = tf(
+            "rebase.review_confirm",
+            &[
+                ("target", target_name.as_str()),
+                ("mode", rebase_empty_mode_label(self.rebase_empty_mode)),
+            ],
         );
         cx.notify();
     }
@@ -2763,9 +2772,9 @@ impl DesktopApp {
         {
             *empty_mode = mode;
         }
-        self.status_message = format!(
-            "Rebase empty-commit mode: {}.",
-            rebase_empty_mode_label(mode)
+        self.status_message = tf(
+            "rebase.empty_mode_status",
+            &[("mode", rebase_empty_mode_label(mode))],
         );
         cx.notify();
     }
@@ -2805,7 +2814,7 @@ impl DesktopApp {
         self.rebase_todo_generation = self.rebase_todo_generation.wrapping_add(1);
         let generation = self.rebase_todo_generation;
         self.rebase_todo_loading = true;
-        self.status_message = format!("Loading commits to replay onto {target_name}...");
+        self.status_message = tf("rebase.todo.loading", &[("target", target_name.as_str())]);
         cx.notify();
 
         let service = self.service.clone();
@@ -2856,18 +2865,27 @@ impl DesktopApp {
                         });
                         this.error = None;
                         this.status_message = if count == 0 {
-                            format!("No commits to replay onto {target_name}.")
+                            tf(
+                                "rebase.todo.loaded_empty",
+                                &[("target", target_name.as_str())],
+                            )
                         } else {
-                            format!(
-                                "Review or reorder {count} commit(s), then start the interactive rebase onto {target_name}."
+                            tf(
+                                "rebase.todo.loaded",
+                                &[
+                                    ("count", &count.to_string()),
+                                    ("target", target_name.as_str()),
+                                ],
                             )
                         };
                         cx.notify();
                     }
                     Err(error) => {
                         this.error = Some(error);
-                        this.status_message =
-                            format!("Could not load commits to replay onto {target_name}.");
+                        this.status_message = tf(
+                            "rebase.todo.load_failed",
+                            &[("target", target_name.as_str())],
+                        );
                         cx.notify();
                     }
                 }
@@ -2884,7 +2902,7 @@ impl DesktopApp {
             let row = editor.rows.get_mut(index)?;
             row.action = row.action.next();
             Some((
-                row.action.label(),
+                rebase_action_label(row.action),
                 row.commit_oid.clone(),
                 row.subject.clone(),
             ))
@@ -2892,7 +2910,14 @@ impl DesktopApp {
             return;
         };
         self.error = None;
-        self.status_message = format!("{label} selected for {} \"{subject}\".", short_oid(&oid));
+        self.status_message = tf(
+            "rebase.todo.action_selected",
+            &[
+                ("action", label),
+                ("short", &short_oid(&oid)),
+                ("subject", subject.as_str()),
+            ],
+        );
         cx.notify();
     }
 
@@ -2911,7 +2936,10 @@ impl DesktopApp {
             return;
         };
         self.error = None;
-        self.status_message = format!("Moved commit to position {}.", destination + 1);
+        self.status_message = tf(
+            "rebase.todo.moved",
+            &[("position", &(destination + 1).to_string())],
+        );
         cx.notify();
     }
 
@@ -2922,8 +2950,7 @@ impl DesktopApp {
         if self.rebase_todo_editor.take().is_some() {
             self.rebase_todo_generation = self.rebase_todo_generation.wrapping_add(1);
             self.error = None;
-            self.status_message =
-                "Interactive rebase plan cancelled. No Git command was run.".into();
+            self.status_message = t("rebase.todo.cancelled").into();
             cx.notify();
         }
     }
@@ -2932,7 +2959,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("start an interactive rebase", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.start_interactive_rebase"), cx) {
             return;
         }
         let Some(editor) = self.rebase_todo_editor.as_ref() else {
@@ -2944,11 +2971,10 @@ impl DesktopApp {
         if repository.operation.is_some() || repository.repository_id != editor.repository_id {
             self.error = Some(UiError::local(
                 "invalid_input",
-                "the repository changed after the interactive rebase plan was loaded",
-                "Cancel the plan, reload the repository, and load a fresh plan.",
+                t("rebase.todo.stale_error"),
+                t("rebase.todo.stale_recovery"),
             ));
-            self.status_message =
-                "The rebase plan is stale. Cancel it and load a fresh plan.".into();
+            self.status_message = t("rebase.todo.stale_status").into();
             cx.notify();
             return;
         }
@@ -2956,7 +2982,7 @@ impl DesktopApp {
             self.error = Some(UiError::local(
                 "invalid_input",
                 message.clone(),
-                "Adjust the interactive rebase plan, then start again.",
+                t("rebase.todo.local_error_recovery"),
             ));
             self.status_message = message;
             cx.notify();
@@ -2983,8 +3009,11 @@ impl DesktopApp {
         self.error = None;
         self.diff_error = None;
         let service = self.service.clone();
-        let pending = format!("Starting the interactive rebase onto {target_name}...");
-        let failure = format!("Interactive rebase onto {target_name} did not start");
+        let pending = tf("rebase.todo.starting", &[("target", target_name.as_str())]);
+        let failure = tf(
+            "rebase.todo.start_failed",
+            &[("target", target_name.as_str())],
+        );
         let operation = async move {
             service
                 .rebase_interactive(
@@ -2997,10 +3026,9 @@ impl DesktopApp {
                 .await
                 .map(|repository| {
                     let message = if repository.operation == Some(RepositoryOperationView::Rebase) {
-                        "Interactive rebase paused; review the operation banner to continue or abort."
-                            .to_owned()
+                        t("rebase.todo.paused").to_owned()
                     } else {
-                        format!("Interactive rebase onto {target_name} completed.")
+                        tf("rebase.todo.completed", &[("target", target_name.as_str())])
                     };
                     WriteOutcome {
                         repository,
@@ -3236,7 +3264,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("take a conflict side", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.take_conflict_side"), cx) {
             return;
         }
         let Some(repository) = self.repository.as_ref() else {
@@ -3258,7 +3286,7 @@ impl DesktopApp {
         if details.path != path || !details.stages.iter().any(|entry| entry.stage == stage) {
             return;
         }
-        let label = stage.label();
+        let label = conflict_side_label(stage);
         self.pending_discard = None;
         self.pending_delete_branch = None;
         self.pending_operation_control = None;
@@ -3269,7 +3297,10 @@ impl DesktopApp {
             path: path.clone(),
             stage,
         });
-        self.status_message = format!("Review the confirmation before taking {label} for {path}.");
+        self.status_message = tf(
+            "conflict.take.review",
+            &[("label", label), ("path", path.as_str())],
+        );
         cx.notify();
     }
 
@@ -3278,8 +3309,7 @@ impl DesktopApp {
             return;
         }
         if self.pending_conflict_side.take().is_some() {
-            self.status_message =
-                "Taking a conflict side was cancelled. The working tree was not changed.".into();
+            self.status_message = t("conflict.take.cancelled").into();
             cx.notify();
         }
     }
@@ -3304,13 +3334,21 @@ impl DesktopApp {
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
         let service = self.service.clone();
-        let label = pending.stage.label();
+        let label = conflict_side_label(pending.stage);
         let path = pending.path.clone();
         let stage = pending.stage;
-        let pending_message = format!("Taking {label} for {path}...");
-        let failure_message = format!("Could not take {label} for {path}");
-        let success_message =
-            format!("Took {label} for {path}. Review the file, then mark it resolved.");
+        let pending_message = tf(
+            "conflict.take.pending",
+            &[("label", label), ("path", path.as_str())],
+        );
+        let failure_message = tf(
+            "conflict.take.failed",
+            &[("label", label), ("path", path.as_str())],
+        );
+        let success_message = tf(
+            "conflict.take.success",
+            &[("label", label), ("path", path.as_str())],
+        );
         let operation = async move {
             service
                 .take_conflict_side(&repository_id, revision, &path, stage)
@@ -3362,8 +3400,7 @@ impl DesktopApp {
             path: path.clone(),
             text,
         });
-        self.status_message =
-            format!("Review the confirmation before saving your edits to {path}.");
+        self.status_message = tf("conflict.save.review", &[("path", path.as_str())]);
         cx.notify();
     }
 
@@ -3372,8 +3409,7 @@ impl DesktopApp {
             return;
         }
         if self.pending_conflict_save.take().is_some() {
-            self.status_message =
-                "Saving the conflict draft was cancelled. The working tree was not changed.".into();
+            self.status_message = t("conflict.save.cancelled").into();
             cx.notify();
         }
     }
@@ -3394,8 +3430,7 @@ impl DesktopApp {
             *value = original;
             cx.notify();
         });
-        self.status_message =
-            "Discarded the unsaved conflict draft. The working tree was not changed.".into();
+        self.status_message = t("conflict.editor.discard_status").into();
         cx.notify();
     }
 
@@ -3425,11 +3460,10 @@ impl DesktopApp {
             self.pending_conflict_save = None;
             self.error = Some(UiError::local(
                 "invalid_input",
-                "the conflict draft changed before it could be saved",
-                "Review the draft and select Save changes again.",
+                t("conflict.save.changed_error"),
+                t("conflict.save.changed_recovery"),
             ));
-            self.status_message =
-                "The conflict draft changed before saving. Review it and try again.".into();
+            self.status_message = t("conflict.save.changed_status").into();
             cx.notify();
             return;
         }
@@ -3442,11 +3476,9 @@ impl DesktopApp {
         let service = self.service.clone();
         let path = pending.path.clone();
         let text = pending.text.clone();
-        let pending_message = format!("Saving your edits to {path}...");
-        let failure_message = format!("Could not save your conflict edits to {path}");
-        let success_message = format!(
-            "Saved your edits to {path}. The index is still unmerged; review the file and mark it resolved."
-        );
+        let pending_message = tf("conflict.save.pending", &[("path", path.as_str())]);
+        let failure_message = tf("conflict.save.failed", &[("path", path.as_str())]);
+        let success_message = tf("conflict.save.success", &[("path", path.as_str())]);
         let operation = async move {
             service
                 .save_conflict_worktree_file(
@@ -3485,9 +3517,9 @@ impl DesktopApp {
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
         let service = self.service.clone();
-        let pending = format!("Marking {path} as resolved...");
-        let failure = format!("Could not mark {path} as resolved");
-        let success = format!("Marked {path} as resolved.");
+        let pending = tf("conflict.resolve.pending", &[("path", path.as_str())]);
+        let failure = tf("conflict.resolve.failed", &[("path", path.as_str())]);
+        let success = tf("conflict.resolve.success", &[("path", path.as_str())]);
         let operation = async move {
             service
                 .mark_conflict_resolved(&repository_id, revision, &path)
@@ -3517,7 +3549,7 @@ impl DesktopApp {
             return;
         }
         let title = operation_title(pending_operation);
-        let label = pending_operation.label();
+        let label = operation_label_text(pending_operation);
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
         let message_pause_kind = if pending_operation == RepositoryOperationView::Rebase {
@@ -3535,21 +3567,21 @@ impl DesktopApp {
         };
         let pause_message = if let Some(kind) = message_pause_kind {
             let message_label = match kind {
-                RebasePauseKindView::Reword => "Reword",
-                RebasePauseKindView::Squash => "Squash",
-                RebasePauseKindView::FixupMessage => "Fixup -c",
+                RebasePauseKindView::Reword => t("rebase.message.label.reword"),
+                RebasePauseKindView::Squash => t("rebase.message.label.squash"),
+                RebasePauseKindView::FixupMessage => t("rebase.message.label.fixup_message"),
                 _ => unreachable!("only message-edit pauses reach this branch"),
             };
             let message = self.reword_message_value.read(cx).trim().to_owned();
             if message.is_empty() {
                 self.error = Some(UiError::local(
                     "invalid_input",
-                    format!("{message_label} message must not be empty"),
-                    "Enter a commit message, then select Apply message & continue.",
+                    tf("rebase.message.empty_error", &[("label", message_label)]),
+                    t("rebase.message.empty_recovery"),
                 ));
-                self.status_message = format!(
-                    "Enter a {} message before continuing the rebase.",
-                    message_label.to_lowercase()
+                self.status_message = tf(
+                    "rebase.message.empty_status",
+                    &[("label", &message_label.to_lowercase())],
                 );
                 cx.notify();
                 return;
@@ -3561,24 +3593,24 @@ impl DesktopApp {
         let service = self.service.clone();
         let (pending, failure, success) = match message_pause_kind {
             Some(RebasePauseKindView::Reword) => (
-                "Applying the reword message and continuing...".to_owned(),
-                "Could not apply the reword message".to_owned(),
-                "Reword message applied; the rebase continued.".to_owned(),
+                t("rebase.message.reword.pending").to_owned(),
+                t("rebase.message.reword.failed").to_owned(),
+                t("rebase.message.reword.success").to_owned(),
             ),
             Some(RebasePauseKindView::Squash) => (
-                "Applying the squash message and continuing...".to_owned(),
-                "Could not apply the squash message".to_owned(),
-                "Squash message applied; the rebase continued.".to_owned(),
+                t("rebase.message.squash.pending").to_owned(),
+                t("rebase.message.squash.failed").to_owned(),
+                t("rebase.message.squash.success").to_owned(),
             ),
             Some(RebasePauseKindView::FixupMessage) => (
-                "Applying the fixup -c message and continuing...".to_owned(),
-                "Could not apply the fixup -c message".to_owned(),
-                "Fixup message applied; the rebase continued.".to_owned(),
+                t("rebase.message.fixup_message.pending").to_owned(),
+                t("rebase.message.fixup_message.failed").to_owned(),
+                t("rebase.message.fixup_message.success").to_owned(),
             ),
             _ => (
-                format!("Continuing {label}..."),
-                format!("Could not continue {label}"),
-                format!("{title} completed."),
+                tf("operation.continue.pending", &[("label", label)]),
+                tf("operation.continue.failed", &[("label", label)]),
+                tf("operation.continue.success", &[("title", title)]),
             ),
         };
         let operation = async move {
@@ -3607,19 +3639,15 @@ impl DesktopApp {
                 {
                     match applied_message {
                         Some(RebasePauseKindView::Reword) => {
-                            "Reword message applied; review the operation banner for the next step."
-                                .to_owned()
+                            t("rebase.message.reword.applied_review").to_owned()
                         }
                         Some(RebasePauseKindView::Squash) => {
-                            "Squash message applied; review the operation banner for the next step."
-                                .to_owned()
+                            t("rebase.message.squash.applied_review").to_owned()
                         }
                         Some(RebasePauseKindView::FixupMessage) => {
-                            "Fixup message applied; review the operation banner for the next step."
-                                .to_owned()
+                            t("rebase.message.fixup_message.applied_review").to_owned()
                         }
-                        _ => "Rebase paused; review the operation banner to continue or abort."
-                            .to_owned(),
+                        _ => t("operation.rebase_paused_review").to_owned(),
                     }
                 } else {
                     success
@@ -3653,9 +3681,9 @@ impl DesktopApp {
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
         let service = self.service.clone();
-        let pending = "Keeping the empty rebase commit...".to_owned();
-        let failure = "Could not keep the empty rebase commit".to_owned();
-        let success = "Kept the empty commit and continued the rebase.".to_owned();
+        let pending = t("operation.keep_empty.pending").to_owned();
+        let failure = t("operation.keep_empty.failed").to_owned();
+        let success = t("operation.keep_empty.success").to_owned();
         let operation = async move {
             service
                 .keep_empty_rebase_commit(&repository_id, revision)
@@ -3664,8 +3692,7 @@ impl DesktopApp {
                     let message = if repository.operation == Some(RepositoryOperationView::Rebase)
                         && repository.rebase_pause.is_some()
                     {
-                        "Empty commit kept; review the operation banner for the next step."
-                            .to_owned()
+                        t("operation.keep_empty.review").to_owned()
                     } else {
                         success
                     };
@@ -3697,17 +3724,11 @@ impl DesktopApp {
         self.pending_operation_control = Some(pending);
         self.pending_operation_start = None;
         self.pending_conflict_side = None;
-        let label = pending.operation().label();
+        let label = operation_label_text(pending.operation());
         self.status_message = match pending {
-            PendingOperationControl::Abort(_) => {
-                format!("Review the confirmation before aborting the {label}.")
-            }
-            PendingOperationControl::Skip(_) => {
-                format!("Review the confirmation before skipping the current {label} step.")
-            }
-            PendingOperationControl::Quit(_) => {
-                format!("Review the confirmation before quitting the {label}.")
-            }
+            PendingOperationControl::Abort(_) => tf("operation.review.abort", &[("label", label)]),
+            PendingOperationControl::Skip(_) => tf("operation.review.skip", &[("label", label)]),
+            PendingOperationControl::Quit(_) => tf("operation.review.quit", &[("label", label)]),
         };
         cx.notify();
     }
@@ -3716,7 +3737,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("abort the operation", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.abort_operation"), cx) {
             return;
         }
         let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
@@ -3729,7 +3750,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("skip the current operation step", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.skip_operation_step"), cx) {
             return;
         }
         let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
@@ -3754,7 +3775,7 @@ impl DesktopApp {
         if self.working {
             return;
         }
-        if self.block_on_unsaved_conflict_draft("quit the operation", cx) {
+        if self.block_on_unsaved_conflict_draft(t("guard.action.quit_operation"), cx) {
             return;
         }
         let Some(operation) = self.repository.as_ref().and_then(|repo| repo.operation) else {
@@ -3768,10 +3789,12 @@ impl DesktopApp {
             return;
         }
         if let Some(pending) = self.pending_operation_control.take() {
-            self.status_message = format!(
-                "{} {} cancelled. The operation is still in progress.",
-                operation_title(pending.operation()),
-                pending.action_label()
+            self.status_message = tf(
+                "operation.control.cancelled",
+                &[
+                    ("title", operation_title(pending.operation())),
+                    ("action", pending.action_label_text()),
+                ],
             );
             cx.notify();
         }
@@ -3790,42 +3813,36 @@ impl DesktopApp {
         let operation_value = pending.operation();
         if repository.operation != Some(operation_value) {
             self.pending_operation_control = None;
-            self.status_message = "The operation state changed; review the refreshed view.".into();
+            self.status_message = t("operation.state_changed").into();
             cx.notify();
             return;
         }
-        let label = operation_value.label();
+        let label = operation_label_text(operation_value);
         let title = operation_title(operation_value);
         let repository_id = repository.repository_id.clone();
         let revision = repository.revision;
         let service = self.service.clone();
         let (pending_message, failure_message, success_message) = match pending {
             PendingOperationControl::Abort(_) => (
-                format!("Aborting {label}..."),
-                format!("Could not abort {label}"),
-                format!("{title} aborted."),
+                tf("operation.abort.pending", &[("label", label)]),
+                tf("operation.abort.failed", &[("label", label)]),
+                tf("operation.abort.success", &[("title", title)]),
             ),
             PendingOperationControl::Skip(_) => (
-                format!("Skipping the current {label} step..."),
-                format!("Could not skip the current {label} step"),
-                format!("Skipped the current {label} step."),
+                tf("operation.skip.pending", &[("label", label)]),
+                tf("operation.skip.failed", &[("label", label)]),
+                tf("operation.skip.success", &[("label", label)]),
             ),
             PendingOperationControl::Quit(operation) => (
-                format!("Quitting {label}..."),
-                format!("Could not quit {label}"),
+                tf("operation.quit.pending", &[("label", label)]),
+                tf("operation.quit.failed", &[("label", label)]),
                 match operation {
-                    RepositoryOperationView::Merge => {
-                        "Quit the merge. Git's merge state was cleared; the index and working tree were left unchanged.".into()
-                    }
-                    RepositoryOperationView::Rebase => {
-                        "Quit the rebase. Git's rebase state was cleared; HEAD remains where it was and the index and working tree were left unchanged.".into()
-                    }
+                    RepositoryOperationView::Merge => t("operation.quit.success.merge").into(),
+                    RepositoryOperationView::Rebase => t("operation.quit.success.rebase").into(),
                     RepositoryOperationView::CherryPick => {
-                        "Quit the cherry-pick. Git's operation state was cleared; the index and working tree were left unchanged.".into()
+                        t("operation.quit.success.cherry_pick").into()
                     }
-                    RepositoryOperationView::Revert => {
-                        "Quit the revert. Git's operation state was cleared; the index and working tree were left unchanged.".into()
-                    }
+                    RepositoryOperationView::Revert => t("operation.quit.success.revert").into(),
                 },
             ),
         };
@@ -3877,10 +3894,10 @@ impl DesktopApp {
         if message.is_empty() {
             self.error = Some(UiError::local(
                 "invalid_input",
-                "commit message must not be empty",
-                "Write a commit message, then try again.",
+                t("commit.error.empty_message"),
+                t("commit.error.empty_message_recovery"),
             ));
-            self.status_message = "Enter a commit message before committing.".into();
+            self.status_message = t("commit.error.empty_message_status").into();
             cx.notify();
             return;
         }
@@ -3896,7 +3913,7 @@ impl DesktopApp {
                     let short_oid: String = result.commit_oid.chars().take(8).collect();
                     WriteOutcome {
                         repository: result.repository,
-                        message: format!("Committed {short_oid}."),
+                        message: tf("commit.status.committed", &[("short", &short_oid)]),
                         clear_commit_form: true,
                         clear_branch_name: false,
                         reset_history_selection: false,
@@ -3905,8 +3922,8 @@ impl DesktopApp {
         };
         self.run_write(
             cx,
-            "Committing staged changes...".into(),
-            "Could not commit staged changes".into(),
+            t("commit.status.pending").into(),
+            t("commit.status.failed").into(),
             operation,
         );
     }
@@ -3949,7 +3966,7 @@ impl DesktopApp {
             return;
         }
         if !allow_conflict_draft
-            && self.block_on_unsaved_conflict_draft("run another repository write", cx)
+            && self.block_on_unsaved_conflict_draft(t("guard.action.repository_write"), cx)
         {
             return;
         }
@@ -4360,69 +4377,80 @@ fn linear_commit_chain_between(
 
 fn operation_title(operation: RepositoryOperationView) -> &'static str {
     match operation {
-        RepositoryOperationView::Merge => "Merge",
-        RepositoryOperationView::Rebase => "Rebase",
-        RepositoryOperationView::CherryPick => "Cherry-pick",
-        RepositoryOperationView::Revert => "Revert",
+        RepositoryOperationView::Merge => t("operation.title.merge"),
+        RepositoryOperationView::Rebase => t("operation.title.rebase"),
+        RepositoryOperationView::CherryPick => t("operation.title.cherry_pick"),
+        RepositoryOperationView::Revert => t("operation.title.revert"),
+    }
+}
+
+/// Lower-case operation noun used inside sentences. `operation.label()` stays
+/// as the stable internal identifier for focus keys and debug selectors.
+fn operation_label_text(operation: RepositoryOperationView) -> &'static str {
+    match operation {
+        RepositoryOperationView::Merge => t("operation.lower.merge"),
+        RepositoryOperationView::Rebase => t("operation.lower.rebase"),
+        RepositoryOperationView::CherryPick => t("operation.lower.cherry_pick"),
+        RepositoryOperationView::Revert => t("operation.lower.revert"),
     }
 }
 
 fn rebase_empty_mode_name(mode: RebaseEmptyMode) -> &'static str {
     match mode {
-        RebaseEmptyMode::Drop => "Drop",
-        RebaseEmptyMode::Keep => "Keep",
-        RebaseEmptyMode::Stop => "Stop",
+        RebaseEmptyMode::Drop => t("rebase.empty.name.drop"),
+        RebaseEmptyMode::Keep => t("rebase.empty.name.keep"),
+        RebaseEmptyMode::Stop => t("rebase.empty.name.stop"),
     }
 }
 
 fn rebase_empty_mode_label(mode: RebaseEmptyMode) -> &'static str {
     match mode {
-        RebaseEmptyMode::Drop => "drop empty commits",
-        RebaseEmptyMode::Keep => "keep empty commits",
-        RebaseEmptyMode::Stop => "stop on an empty commit",
+        RebaseEmptyMode::Drop => t("rebase.empty.label.drop"),
+        RebaseEmptyMode::Keep => t("rebase.empty.label.keep"),
+        RebaseEmptyMode::Stop => t("rebase.empty.label.stop"),
     }
 }
 
 fn rebase_empty_mode_description(mode: RebaseEmptyMode) -> &'static str {
     match mode {
-        RebaseEmptyMode::Drop => "Drop commits that become empty.",
-        RebaseEmptyMode::Keep => "Keep commits that become empty.",
-        RebaseEmptyMode::Stop => "Stop when a commit becomes empty so you can keep or skip it.",
+        RebaseEmptyMode::Drop => t("rebase.empty.description.drop"),
+        RebaseEmptyMode::Keep => t("rebase.empty.description.keep"),
+        RebaseEmptyMode::Stop => t("rebase.empty.description.stop"),
     }
 }
 
-fn rebase_empty_mode_confirmation(mode: RebaseEmptyMode) -> &'static str {
-    match mode {
-        RebaseEmptyMode::Drop => {
-            "Commits that become empty will be dropped (--empty=drop). Clean cherry-picks are reapplied first so they are dropped by this mode too."
-        }
-        RebaseEmptyMode::Keep => {
-            "Commits that become empty will be kept (--empty=keep). Clean cherry-picks are reapplied first so they are kept by this mode too."
-        }
-        RebaseEmptyMode::Stop => {
-            "Git will stop when a commit becomes empty (--empty=stop), including clean cherry-picks; the operation banner then lets you keep or skip that empty commit."
-        }
+fn rebase_action_label(action: RebaseTodoAction) -> &'static str {
+    match action {
+        RebaseTodoAction::Pick => t("rebase.action.pick"),
+        RebaseTodoAction::Reword => t("rebase.action.reword"),
+        RebaseTodoAction::Edit => t("rebase.action.edit"),
+        RebaseTodoAction::Squash => t("rebase.action.squash"),
+        RebaseTodoAction::Drop => t("rebase.action.drop"),
+        RebaseTodoAction::Fixup => t("rebase.action.fixup"),
+        RebaseTodoAction::FixupWithMessage => t("rebase.action.fixup_c"),
+        RebaseTodoAction::PickAndBreak => t("rebase.action.break_action"),
+        RebaseTodoAction::PickAndExec => t("rebase.action.exec_action"),
     }
 }
 
 fn rebase_todo_local_error(rows: &[RebaseTodoRow], cx: &App) -> Option<String> {
     if rows.is_empty() {
-        return Some("There are no commits to replay in this interactive rebase plan.".into());
+        return Some(t("rebase.todo.error.no_commits").into());
     }
     let mut has_preceding_commit = false;
     for (index, row) in rows.iter().enumerate() {
         if row.action.needs_exec_command() {
             let command = row.exec_command.read(cx).trim().to_owned();
             if command.is_empty() {
-                return Some(format!(
-                    "Exec at position {} needs a shell command.",
-                    index + 1
+                return Some(tf(
+                    "rebase.todo.error.exec_needs_command",
+                    &[("position", &(index + 1).to_string())],
                 ));
             }
             if command.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0')) {
-                return Some(format!(
-                    "Exec at position {} must be a single-line shell command.",
-                    index + 1
+                return Some(tf(
+                    "rebase.todo.error.exec_single_line",
+                    &[("position", &(index + 1).to_string())],
                 ));
             }
             has_preceding_commit = true;
@@ -4434,10 +4462,12 @@ fn rebase_todo_local_error(rows: &[RebaseTodoRow], cx: &App) -> Option<String> {
             | RebaseTodoAction::Squash
             | RebaseTodoAction::FixupWithMessage => {
                 if !has_preceding_commit {
-                    return Some(format!(
-                        "{} at position {} must follow a commit that is kept, not dropped.",
-                        row.action.label(),
-                        index + 1
+                    return Some(tf(
+                        "rebase.todo.error.fold_needs_commit",
+                        &[
+                            ("action", rebase_action_label(row.action)),
+                            ("position", &(index + 1).to_string()),
+                        ],
                     ));
                 }
             }
@@ -4480,13 +4510,13 @@ fn rebase_pause_slug(kind: RebasePauseKindView) -> &'static str {
 fn rebase_pause_chip(kind: RebasePauseKindView) -> Option<&'static str> {
     match kind {
         RebasePauseKindView::Conflict => None,
-        RebasePauseKindView::Edit => Some("Paused for edit"),
-        RebasePauseKindView::Reword => Some("Paused for reword"),
-        RebasePauseKindView::Squash => Some("Paused for squash"),
-        RebasePauseKindView::FixupMessage => Some("Paused for fixup message"),
-        RebasePauseKindView::ExecFailed => Some("Exec command failed"),
-        RebasePauseKindView::Break => Some("Paused at break"),
-        RebasePauseKindView::EmptyCommit => Some("Empty commit stopped"),
+        RebasePauseKindView::Edit => Some(t("rebase.pause.chip.edit")),
+        RebasePauseKindView::Reword => Some(t("rebase.pause.chip.reword")),
+        RebasePauseKindView::Squash => Some(t("rebase.pause.chip.squash")),
+        RebasePauseKindView::FixupMessage => Some(t("rebase.pause.chip.fixup_message")),
+        RebasePauseKindView::ExecFailed => Some(t("rebase.pause.chip.exec_failed")),
+        RebasePauseKindView::Break => Some(t("rebase.pause.chip.break")),
+        RebasePauseKindView::EmptyCommit => Some(t("rebase.pause.chip.empty_commit")),
         RebasePauseKindView::Other => None,
     }
 }
@@ -4496,9 +4526,9 @@ fn conflict_stage_section(
     stage: Option<&ConflictStageView>,
 ) -> AnyElement {
     let (slug, heading) = match kind {
-        ConflictStageViewKind::Base => ("base", "BASE (stage 1) - common ancestor"),
-        ConflictStageViewKind::Ours => ("ours", "OURS (stage 2) - current side"),
-        ConflictStageViewKind::Theirs => ("theirs", "THEIRS (stage 3) - incoming side"),
+        ConflictStageViewKind::Base => ("base", t("conflict.stage.heading.base")),
+        ConflictStageViewKind::Ours => ("ours", t("conflict.stage.heading.ours")),
+        ConflictStageViewKind::Theirs => ("theirs", t("conflict.stage.heading.theirs")),
     };
     let section = div()
         .id(format!("conflict-stage-{slug}"))
@@ -4525,7 +4555,7 @@ fn conflict_stage_section(
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child("Not present in the index for this path."),
+                    .child(t("conflict.stage.not_present")),
             )
             .into_any_element();
     };
@@ -4534,14 +4564,14 @@ fn conflict_stage_section(
         div()
             .text_size(px(12.))
             .text_color(rgb(MUTED))
-            .child("Binary content is not displayed.")
+            .child(t("conflict.stage.binary"))
             .into_any_element()
     } else if let Some(text) = stage.text.as_deref() {
         if text.is_empty() {
             div()
                 .text_size(px(12.))
                 .text_color(rgb(MUTED))
-                .child("(empty file)")
+                .child(t("conflict.stage.empty_file"))
                 .into_any_element()
         } else {
             let lines: Vec<AnyElement> = text
@@ -4566,11 +4596,19 @@ fn conflict_stage_section(
         div()
             .text_size(px(12.))
             .text_color(rgb(MUTED))
-            .child("Text is not valid UTF-8 and is not displayed.")
+            .child(t("conflict.stage.invalid_utf8"))
             .into_any_element()
     };
 
     section.child(body).into_any_element()
+}
+
+fn conflict_side_label(stage: ConflictStageViewKind) -> &'static str {
+    match stage {
+        ConflictStageViewKind::Base => t("conflict.stage.side.base"),
+        ConflictStageViewKind::Ours => t("conflict.stage.side.ours"),
+        ConflictStageViewKind::Theirs => t("conflict.stage.side.theirs"),
+    }
 }
 
 fn combined_diff_line_colors(prefix: &str) -> (u32, u32) {
@@ -4592,15 +4630,15 @@ fn combined_diff_line_colors(prefix: &str) -> (u32, u32) {
 
 fn change_kind_label(kind: &FileChangeKindView) -> &'static str {
     match kind {
-        FileChangeKindView::Added => "added",
-        FileChangeKindView::Modified => "modified",
-        FileChangeKindView::Deleted => "deleted",
-        FileChangeKindView::Renamed => "renamed",
-        FileChangeKindView::Copied => "copied",
-        FileChangeKindView::TypeChanged => "type changed",
-        FileChangeKindView::Untracked => "untracked",
-        FileChangeKindView::Conflicted => "conflicted",
-        FileChangeKindView::Unknown => "unknown",
+        FileChangeKindView::Added => t("change.kind.added"),
+        FileChangeKindView::Modified => t("change.kind.modified"),
+        FileChangeKindView::Deleted => t("change.kind.deleted"),
+        FileChangeKindView::Renamed => t("change.kind.renamed"),
+        FileChangeKindView::Copied => t("change.kind.copied"),
+        FileChangeKindView::TypeChanged => t("change.kind.type_changed"),
+        FileChangeKindView::Untracked => t("change.kind.untracked"),
+        FileChangeKindView::Conflicted => t("change.kind.conflicted"),
+        FileChangeKindView::Unknown => t("change.kind.unknown"),
     }
 }
 
@@ -4616,19 +4654,25 @@ fn change_kind_color(kind: &FileChangeKindView) -> u32 {
 
 fn commit_hint(staged: usize, conflicts: usize, amend: bool, unborn: bool) -> String {
     if conflicts > 0 {
-        format!("{conflicts} conflicted file(s) must be resolved before committing.")
+        tf(
+            "commit.hint.conflicts",
+            &[("count", &conflicts.to_string())],
+        )
     } else if amend && unborn {
-        "The first commit cannot be amended.".into()
+        t("commit.hint.first_commit_cannot_amend").into()
     } else if amend {
         if staged > 0 {
-            format!("{staged} staged file(s); this will replace the last commit.")
+            tf(
+                "commit.hint.replace_last_commit",
+                &[("count", &staged.to_string())],
+            )
         } else {
-            "Rewriting the last commit message.".into()
+            t("commit.hint.rewrite_last_message").into()
         }
     } else if staged > 0 {
-        format!("{staged} staged file(s) ready to commit.")
+        tf("commit.hint.ready", &[("count", &staged.to_string())])
     } else {
-        "Stage files before committing.".into()
+        t("commit.hint.stage_files").into()
     }
 }
 
@@ -4653,7 +4697,11 @@ fn diff_mode_button(
         .text_color(rgb(if active { 0xffffff } else { MUTED }))
         .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
         .on_click(cx.listener(move |this, _, _, cx| this.set_diff_mode(side, cx)))
-        .action_focus(focus, gpui::Role::Tab, format!("{label} diff"))
+        .action_focus(
+            focus,
+            gpui::Role::Tab,
+            tf("diff.mode_aria", &[("label", label)]),
+        )
         .aria_selected(active)
         .when(!enabled, |element| {
             element.aria_description(t("topbar.disabled_operation"))
@@ -4688,7 +4736,11 @@ fn conflict_mode_button(
         .text_color(rgb(if active { 0xffffff } else { MUTED }))
         .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
         .on_click(cx.listener(move |this, _, _, cx| this.set_conflict_view_mode(combined, cx)))
-        .action_focus(focus, gpui::Role::Tab, format!("{label} view"))
+        .action_focus(
+            focus,
+            gpui::Role::Tab,
+            tf("conflict.mode_aria", &[("label", label)]),
+        )
         .aria_selected(active)
         .when(!enabled, |element| {
             element.aria_description(t("topbar.disabled_operation"))
@@ -4724,9 +4776,7 @@ fn take_conflict_side_button(
         }))
         .action_focus(focus, gpui::Role::Button, label)
         .when(!enabled, |element| {
-            element.aria_description(
-                "Disabled: save or discard the conflict editor draft first, or wait for the current repository operation to finish.",
-            )
+            element.aria_description(t("conflict.take_side.disabled"))
         })
         .child(label)
         .into_any_element()
@@ -4734,9 +4784,9 @@ fn take_conflict_side_button(
 
 fn render_conflict_editor_unavailable(details: &ConflictDetailsView) -> AnyElement {
     let message = if details.worktree_present && details.worktree_is_binary {
-        "The working-tree conflict file is binary. The in-app text editor is unavailable; use Stages to inspect the conflict or resolve it with an external tool."
+        t("conflict.editor.unavailable_binary")
     } else {
-        "The working-tree conflict file is not valid UTF-8. The in-app text editor is unavailable; use Stages to inspect the conflict or resolve it with an external tool."
+        t("conflict.editor.unavailable_utf8")
     };
     div()
         .id("conflict-editor-unavailable")
@@ -5051,7 +5101,7 @@ impl DesktopApp {
             .repository
             .as_ref()
             .and_then(|repository| repository.branch.head.clone())
-            .unwrap_or_else(|| "the current branch".to_owned());
+            .unwrap_or_else(|| t("operation.current_branch").to_owned());
         let enabled = !self.working && !self.rebase_todo_loading;
         let can_start = enabled && !editor.rows.is_empty();
         let mut rows: Vec<AnyElement> = Vec::with_capacity(editor.rows.len());
@@ -5095,7 +5145,7 @@ impl DesktopApp {
                         Editor::over(
                             row.exec_command.clone(),
                             true,
-                            "Shell command (run by Git after this commit)",
+                            t("rebase.todo.exec_placeholder"),
                             window,
                             cx,
                         )
@@ -5142,7 +5192,7 @@ impl DesktopApp {
                                 .text_size(px(9.))
                                 .text_color(rgb(MUTED))
                                 .whitespace_normal()
-                                .child("SHELL COMMAND (run after this commit via Git's shell)"),
+                                .child(t("rebase.todo.exec_heading")),
                         )
                         .child(
                             div()
@@ -5151,7 +5201,7 @@ impl DesktopApp {
                                 .key_context("TextInput")
                                 .track_focus(&focus_handle)
                                 .role(gpui::Role::TextInput)
-                                .aria_label("Shell command")
+                                .aria_label(t("rebase.todo.exec_aria"))
                                 .map(standard_actions(exec_editor.clone()))
                                 .w_full()
                                 .h(px(28.))
@@ -5216,15 +5266,18 @@ impl DesktopApp {
                             .action_focus(
                                 &action_focus,
                                 gpui::Role::Button,
-                                format!(
-                                    "Change rebase action for {commit_short}: currently {}",
-                                    action.label()
+                                tf(
+                                    "rebase.todo.action_aria",
+                                    &[
+                                        ("commit", commit_short.as_str()),
+                                        ("action", rebase_action_label(action)),
+                                    ],
                                 ),
                             )
                             .when(!enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child(action.label()),
+                            .child(rebase_action_label(action)),
                     )
                     .child(subject_column)
                     .child(
@@ -5247,16 +5300,19 @@ impl DesktopApp {
                             .action_focus(
                                 &up_focus,
                                 gpui::Role::Button,
-                                format!("Move commit {commit_short} up"),
+                                tf(
+                                    "rebase.todo.move_up_aria",
+                                    &[("commit", commit_short.as_str())],
+                                ),
                             )
                             .when(!can_up, |element| {
                                 element.aria_description(if enabled {
-                                    "Disabled: already the first commit in the plan."
+                                    t("rebase.todo.disabled_first")
                                 } else {
                                     t("topbar.disabled_operation")
                                 })
                             })
-                            .child("Up"),
+                            .child(t("rebase.todo.up")),
                     )
                     .child(
                         div()
@@ -5280,16 +5336,19 @@ impl DesktopApp {
                             .action_focus(
                                 &down_focus,
                                 gpui::Role::Button,
-                                format!("Move commit {commit_short} down"),
+                                tf(
+                                    "rebase.todo.move_down_aria",
+                                    &[("commit", commit_short.as_str())],
+                                ),
                             )
                             .when(!can_down, |element| {
                                 element.aria_description(if enabled {
-                                    "Disabled: already the last commit in the plan."
+                                    t("rebase.todo.disabled_last")
                                 } else {
                                     t("topbar.disabled_operation")
                                 })
                             })
-                            .child("Down"),
+                            .child(t("rebase.todo.down")),
                     )
                     .into_any_element(),
             );
@@ -5300,16 +5359,12 @@ impl DesktopApp {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
-                    div()
-                        .text_color(rgb(TEXT))
-                        .child("No commits to replay onto the selected target."),
-                )
+                .child(div().text_color(rgb(TEXT)).child(t("rebase.todo.no_rows")))
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(MUTED))
-                        .child("The current branch is already based on this target, or there are no pending commits."),
+                        .child(t("rebase.todo.no_rows_detail")),
                 )
                 .into_any_element()
         } else {
@@ -5357,26 +5412,31 @@ impl DesktopApp {
                                     .flex_col()
                                     .gap_1()
                                     .min_w(px(0.))
-                                    .child(muted_label("INTERACTIVE REBASE"))
+                                    .child(muted_label(t("rebase.todo.heading")))
                                     .child(
                                         div()
                                             .text_size(px(20.))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(format!(
-                                                "{current} → {}",
-                                                editor.target_name
+                                            .child(tf(
+                                                "rebase.todo.target_line",
+                                                &[
+                                                    ("current", current.as_str()),
+                                                    ("target", editor.target_name.as_str()),
+                                                ],
                                             )),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(MUTED))
-                                            .child(format!(
-                                                "{} pending commit(s) · empty-commit mode: {}",
-                                                editor.rows.len(),
-                                                rebase_empty_mode_label(self.rebase_empty_mode)
-                                            )),
-                                    ),
+                                    .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
+                                        tf(
+                                            "rebase.todo.summary",
+                                            &[
+                                                ("count", &editor.rows.len().to_string()),
+                                                (
+                                                    "mode",
+                                                    rebase_empty_mode_label(self.rebase_empty_mode),
+                                                ),
+                                            ],
+                                        ),
+                                    )),
                             )
                             .child(
                                 div()
@@ -5389,7 +5449,7 @@ impl DesktopApp {
                                     .bg(rgb(0x2a2214))
                                     .text_size(px(10.))
                                     .text_color(rgb(AMBER))
-                                    .child("REWRITES HISTORY"),
+                                    .child(t("rebase.todo.rewrites_history")),
                             ),
                     )
                     .child(
@@ -5398,7 +5458,7 @@ impl DesktopApp {
                             .text_size(px(12.))
                             .text_color(rgb(0xc9d1d9))
                             .whitespace_normal()
-                            .child("Actions: Pick replays a commit · Reword replays then asks for a new message in the rebase banner · Edit stops after replaying so you can edit and amend with Git or your own editor, then Continue · Squash folds into the previous commit and asks for a combined message · Fixup folds into the previous commit and discards its message · Fixup -c folds into the previous commit and asks for its message to be edited · Drop omits it · Break replays the commit then pauses before the next instruction · Exec replays the commit then runs the shell command below using Git's shell. Click an action badge to cycle it; Up/Down reorders."),
+                            .child(t("rebase.todo.guide.actions")),
                     )
                     .child(
                         div()
@@ -5406,7 +5466,7 @@ impl DesktopApp {
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .whitespace_normal()
-                            .child("Reword, Squash, and Fixup -c pause for the message editor in the rebase banner; Break pauses after replaying the selected commit so you can inspect before Continue. Exec runs the command only when you start, with your user permissions through Git's shell; commands must be non-empty single lines. Start applies the plan with the selected empty-commit mode; Cancel leaves HEAD, the index, and the worktree unchanged."),
+                            .child(t("rebase.todo.guide.runtime")),
                     )
                     .child(list)
                     .child(
@@ -5423,9 +5483,9 @@ impl DesktopApp {
                                     .text_color(rgb(MUTED))
                                     .whitespace_normal()
                                     .child(if editor.rows.is_empty() {
-                                        "This branch has no commits to replay onto the selected target."
+                                        t("rebase.todo.empty_hint")
                                     } else {
-                                        "Nothing runs until you start. Use Up/Down to change the replay order, or cycle an action badge."
+                                        t("rebase.todo.ready_hint")
                                     }),
                             )
                             .child(
@@ -5456,12 +5516,12 @@ impl DesktopApp {
                                             .action_focus(
                                                 &cancel_focus,
                                                 gpui::Role::Button,
-                                                "Cancel interactive rebase",
+                                                t("rebase.todo.cancel_aria"),
                                             )
                                             .when(!enabled, |element| {
-                                                element.aria_description(
-                                                    t("topbar.disabled_operation"),
-                                                )
+                                                element.aria_description(t(
+                                                    "topbar.disabled_operation",
+                                                ))
                                             })
                                             .child(t("common.cancel")),
                                     )
@@ -5475,7 +5535,11 @@ impl DesktopApp {
                                             .rounded(px(6.))
                                             .bg(rgb(if can_start { ACCENT_DARK } else { 0x1b2a3f }))
                                             .text_size(px(11.))
-                                            .text_color(rgb(if can_start { 0xffffff } else { MUTED }))
+                                            .text_color(rgb(if can_start {
+                                                0xffffff
+                                            } else {
+                                                MUTED
+                                            }))
                                             .when(can_start, |element| {
                                                 element.cursor(CursorStyle::PointingHand)
                                             })
@@ -5485,16 +5549,16 @@ impl DesktopApp {
                                             .action_focus(
                                                 &start_focus,
                                                 gpui::Role::Button,
-                                                "Start interactive rebase",
+                                                t("rebase.todo.start_aria"),
                                             )
                                             .when(!can_start, |element| {
                                                 element.aria_description(if enabled {
-                                                    "Disabled: the plan has no commits to replay."
+                                                    t("rebase.todo.disabled_empty")
                                                 } else {
                                                     t("topbar.disabled_operation")
                                                 })
                                             })
-                                            .child("Start interactive rebase"),
+                                            .child(t("rebase.todo.start_aria")),
                                     ),
                             ),
                     ),
@@ -6148,7 +6212,10 @@ impl DesktopApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(AMBER))
                             .whitespace_normal()
-                            .child(format!("Restore the registry from {}?", path.display())),
+                            .child(tf(
+                                "backup.restore_question",
+                                &[("path", &path.display().to_string())],
+                            )),
                     )
                     .child(
                         div()
@@ -6207,10 +6274,10 @@ impl DesktopApp {
 
         let mut meta_lines: Vec<String> = Vec::new();
         if let Some(oid) = &branch.oid {
-            meta_lines.push(format!("HEAD {}", short_oid(oid)));
+            meta_lines.push(tf("sidebar.head_oid", &[("short", &short_oid(oid))]));
         }
         if let Some(upstream) = &branch.upstream {
-            meta_lines.push(format!("Tracking {upstream}"));
+            meta_lines.push(tf("sidebar.tracking", &[("upstream", upstream.as_str())]));
         }
         if let Some(counts) = &branch.ahead_behind {
             let ahead = counts.ahead.to_string();
@@ -6264,9 +6331,9 @@ impl DesktopApp {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(self.count_chip("staged", staged, GREEN))
-                    .child(self.count_chip("unstaged", unstaged, ACCENT))
-                    .child(self.count_chip("conflict", conflicts, AMBER)),
+                    .child(self.count_chip(t("sidebar.count.staged"), staged, GREEN))
+                    .child(self.count_chip(t("sidebar.count.unstaged"), unstaged, ACCENT))
+                    .child(self.count_chip(t("sidebar.count.conflict"), conflicts, AMBER)),
             );
 
         let branch_editor = window.use_state(cx, |window, cx| {
@@ -6285,9 +6352,9 @@ impl DesktopApp {
         let create_disabled_reason = if self.working {
             t("topbar.disabled_operation")
         } else if view.branch.unborn {
-            "Disabled: create the first commit before adding a branch."
+            t("sidebar.create_branch.disabled_unborn")
         } else {
-            "Disabled: finish or abort the current operation before adding a branch."
+            t("sidebar.create_branch.disabled_operation")
         };
         let branch_input = div()
             .id("branch-name-input")
@@ -6365,9 +6432,9 @@ impl DesktopApp {
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
                     .child(if view.operation.is_some() {
-                        "Finish or abort the current operation before adding a branch."
+                        t("sidebar.create_branch.hint_operation")
                     } else if view.branch.unborn {
-                        "Create the first commit before adding a branch."
+                        t("sidebar.create_branch.hint_unborn")
                     } else {
                         t("sidebar.create_branch_hint")
                     }),
@@ -6385,16 +6452,22 @@ impl DesktopApp {
                 .upstream
                 .clone()
                 .unwrap_or_else(|| branch.full_name.clone());
-            let branch_description = format!(
-                "{}Upstream {upstream}",
-                if branch.is_head {
-                    "Current branch. "
-                } else if is_remote {
-                    "Remote branch. "
-                } else {
-                    ""
-                }
-            );
+            let branch_description = if branch.is_head {
+                tf(
+                    "sidebar.branch_description.current",
+                    &[("upstream", upstream.as_str())],
+                )
+            } else if is_remote {
+                tf(
+                    "sidebar.branch_description.remote",
+                    &[("upstream", upstream.as_str())],
+                )
+            } else {
+                tf(
+                    "sidebar.branch_description.other",
+                    &[("upstream", upstream.as_str())],
+                )
+            };
             let row_focus = self.action_focus(&format!("branch:{}", branch.full_name), cx);
             let mut row = div()
                 .id(("branch-row", index))
@@ -6498,7 +6571,10 @@ impl DesktopApp {
                             .action_focus(
                                 &checkout_focus,
                                 gpui::Role::Button,
-                                format!("Checkout {}", branch.name),
+                                tf(
+                                    "sidebar.branch_action.checkout_aria",
+                                    &[("name", branch.name.as_str())],
+                                ),
                             )
                             .when(!actions_enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
@@ -6528,12 +6604,15 @@ impl DesktopApp {
                             .action_focus(
                                 &merge_focus,
                                 gpui::Role::Button,
-                                format!("Merge {}", branch.name),
+                                tf(
+                                    "sidebar.branch_action.merge_aria",
+                                    &[("name", branch.name.as_str())],
+                                ),
                             )
                             .when(!actions_enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child("Merge"),
+                            .child(t("common.merge")),
                     )
                     .child(
                         div()
@@ -6561,7 +6640,10 @@ impl DesktopApp {
                             .action_focus(
                                 &delete_focus,
                                 gpui::Role::Button,
-                                format!("Delete {}", branch.name),
+                                tf(
+                                    "sidebar.branch_action.delete_aria",
+                                    &[("name", branch.name.as_str())],
+                                ),
                             )
                             .when(!actions_enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
@@ -6617,7 +6699,7 @@ impl DesktopApp {
                     .child(muted_label(t("sidebar.branches")))
                     .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(
                         if self.branches_loading {
-                            "loading...".to_owned()
+                            t("common.loading").to_owned()
                         } else {
                             let count = self.branches.len().to_string();
                             tf("sidebar.branch_count", &[("count", count.as_str())])
@@ -6666,14 +6748,16 @@ impl DesktopApp {
     ) -> AnyElement {
         let enabled = !self.working && !view.branch.unborn && !view.branch.detached;
         let hint = if view.branch.unborn {
-            "Create a first commit before rebasing.".to_owned()
+            t("rebase.action.hint_unborn").to_owned()
         } else if view.branch.detached {
-            "Check out a branch before rebasing onto another branch.".to_owned()
+            t("rebase.action.hint_detached").to_owned()
         } else {
-            format!(
-                "Rebase {} onto {}. Rewrites history; conflicts can be resumed from the operation banner.",
-                view.branch.head.as_deref().unwrap_or("HEAD"),
-                target.name
+            tf(
+                "rebase.action.hint",
+                &[
+                    ("current", view.branch.head.as_deref().unwrap_or("HEAD")),
+                    ("target", target.name.as_str()),
+                ],
             )
         };
         let full_name = target.full_name.clone();
@@ -6682,9 +6766,9 @@ impl DesktopApp {
         let disabled_description = if self.working {
             t("topbar.disabled_operation")
         } else if view.branch.unborn {
-            "Disabled: create a first commit before rebasing."
+            t("rebase.action.disabled_unborn")
         } else {
-            "Disabled: check out a branch before rebasing onto another branch."
+            t("rebase.action.disabled_detached")
         };
         let mut mode_buttons: Vec<AnyElement> = Vec::new();
         for mode in [
@@ -6721,7 +6805,10 @@ impl DesktopApp {
                     .action_focus(
                         &focus,
                         gpui::Role::RadioButton,
-                        format!("Empty commit mode: {}", rebase_empty_mode_name(mode)),
+                        tf(
+                            "rebase.action.mode_aria",
+                            &[("mode", rebase_empty_mode_name(mode))],
+                        ),
                     )
                     .aria_toggled(if selected {
                         gpui::Toggled::True
@@ -6768,7 +6855,7 @@ impl DesktopApp {
                         div()
                             .text_size(px(10.))
                             .text_color(rgb(MUTED))
-                            .child("When a replayed commit becomes empty:"),
+                            .child(t("rebase.action.empty_mode_question")),
                     )
                     .child(div().flex().gap_1().children(mode_buttons))
                     .child(
@@ -6785,7 +6872,7 @@ impl DesktopApp {
                             .text_size(px(9.))
                             .text_color(rgb(MUTED))
                             .whitespace_normal()
-                            .child("Clean cherry-picks are reapplied so this choice also covers commits already upstream (--reapply-cherry-picks)."),
+                            .child(t("rebase.action.reapply_note")),
                     ),
             )
             .child(
@@ -6817,12 +6904,15 @@ impl DesktopApp {
                             .action_focus(
                                 &rebase_focus,
                                 gpui::Role::Button,
-                                format!("Rebase onto {}", target.name),
+                                tf(
+                                    "rebase.action.rebase_aria",
+                                    &[("target", target.name.as_str())],
+                                ),
                             )
                             .when(!enabled, |element| {
                                 element.aria_description(disabled_description)
                             })
-                            .child("Rebase onto"),
+                            .child(t("rebase.action.rebase_button")),
                     )
                     .child(
                         div()
@@ -6847,12 +6937,15 @@ impl DesktopApp {
                             .action_focus(
                                 &todo_focus,
                                 gpui::Role::Button,
-                                format!("Edit todo for {}", target.name),
+                                tf(
+                                    "rebase.action.edit_todo_aria",
+                                    &[("target", target.name.as_str())],
+                                ),
                             )
                             .when(!enabled, |element| {
                                 element.aria_description(disabled_description)
                             })
-                            .child("Edit todo..."),
+                            .child(t("rebase.action.edit_todo_button")),
                     ),
             )
             .into_any_element()
@@ -6887,14 +6980,14 @@ impl DesktopApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(0xffdcd7))
                     .whitespace_normal()
-                    .child(format!("Delete local branch {display_name}?")),
+                    .child(tf("branch.delete.heading", &[("name", display_name)])),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(0xc9d1d9))
                     .whitespace_normal()
-                    .child("Safe delete removes it only when it is fully merged; Git refuses unmerged or checked-out branches. This cannot be undone."),
+                    .child(t("branch.delete.detail")),
             )
             .child(
                 div()
@@ -6914,19 +7007,15 @@ impl DesktopApp {
                             .bg(rgb(PANEL_ALT))
                             .text_size(px(11.))
                             .text_color(rgb(TEXT))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_delete_branch(cx)))
                             .action_focus(
                                 &cancel_focus,
                                 gpui::Role::Button,
-                                "Cancel branch deletion",
+                                t("branch.delete.cancel_aria"),
                             )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
                             .child(t("common.cancel")),
                     )
@@ -6941,21 +7030,17 @@ impl DesktopApp {
                             .bg(rgb(0x8b2c2c))
                             .text_size(px(11.))
                             .text_color(rgb(0xffffff))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_delete_branch(cx)))
                             .action_focus(
                                 &confirm_focus,
                                 gpui::Role::Button,
-                                format!("Delete branch {display_name}"),
+                                tf("branch.delete.confirm_aria", &[("name", display_name)]),
                             )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child("Delete branch"),
+                            .child(t("branch.delete.confirm_button")),
                     ),
             )
             .into_any_element()
@@ -6971,7 +7056,10 @@ impl DesktopApp {
             .border_color(rgb(BORDER))
             .text_size(px(10.))
             .text_color(rgb(if count > 0 { color } else { MUTED }))
-            .child(format!("{count} {label}"))
+            .child(tf(
+                "sidebar.count_chip",
+                &[("count", &count.to_string()), ("label", label)],
+            ))
             .into_any_element()
     }
 
@@ -7655,9 +7743,9 @@ impl DesktopApp {
             .find(|file| file.path == path)
             .is_some_and(|file| file.kind == FileChangeKindView::Untracked);
         let detail = if untracked {
-            "This untracked file will be permanently deleted."
+            t("changes.discard.detail_untracked")
         } else {
-            "The worktree will be restored from the staged index. Staged content is kept."
+            t("changes.discard.detail_tracked")
         };
         let confirm_label = if untracked {
             t("changes.delete_untracked")
@@ -7687,14 +7775,14 @@ impl DesktopApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(0xffdcd7))
                     .whitespace_normal()
-                    .child(format!("Discard unstaged changes to {path}?")),
+                    .child(tf("changes.discard.heading", &[("path", path)])),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(0xc9d1d9))
                     .whitespace_normal()
-                    .child(format!("{detail} This cannot be undone.")),
+                    .child(detail),
             )
             .child(
                 div()
@@ -7716,7 +7804,11 @@ impl DesktopApp {
                             .text_color(rgb(TEXT))
                             .cursor(CursorStyle::PointingHand)
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_discard(cx)))
-                            .action_focus(&cancel_focus, gpui::Role::Button, "Cancel discard")
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                t("changes.discard.cancel_aria"),
+                            )
                             .when(self.working, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
                             })
@@ -8482,26 +8574,11 @@ impl DesktopApp {
     ) -> AnyElement {
         let mut column = div().flex().flex_col().gap_3();
         let (notice, color, background, border) = if !details.worktree_present {
-            (
-                "The working tree file is missing. This is expected for some modify/delete conflicts; review the available index stages before marking resolved.",
-                AMBER,
-                0x2a2214,
-                0x7a5a2f,
-            )
+            (t("conflict.notice.missing"), AMBER, 0x2a2214, 0x7a5a2f)
         } else if details.worktree_has_conflict_markers {
-            (
-                "The working-tree file on disk still looks like it contains conflict markers (<<<<<<<, =======, >>>>>>>, or |||||||). Edit it below or in your own editor and remove every marker before marking it resolved. This notice reflects the file on disk, not unsaved editor text, and does not block the button.",
-                AMBER,
-                0x2a2214,
-                0x7a5a2f,
-            )
+            (t("conflict.notice.markers"), AMBER, 0x2a2214, 0x7a5a2f)
         } else {
-            (
-                "No conflict markers were detected in the working-tree copy on disk. Review the result before marking resolved; this notice reflects the file on disk, not unsaved editor text, and is only a heuristic.",
-                MUTED,
-                PANEL_ALT,
-                BORDER,
-            )
+            (t("conflict.notice.clean"), MUTED, PANEL_ALT, BORDER)
         };
         column = column.child(
             div()
@@ -8537,7 +8614,7 @@ impl DesktopApp {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .whitespace_normal()
-                    .child("INDEX STAGES (base = common ancestor, ours = current side, theirs = incoming side)"),
+                    .child(t("conflict.stage.heading")),
             );
             for kind in [
                 ConflictStageViewKind::Base,
@@ -8570,7 +8647,7 @@ impl DesktopApp {
             Editor::over(
                 self.conflict_editor_value.clone(),
                 false,
-                "Conflict file contents",
+                t("conflict.editor.placeholder"),
                 window,
                 cx,
             )
@@ -8594,11 +8671,11 @@ impl DesktopApp {
         let save_enabled = enabled && dirty && !has_pending;
         let discard_enabled = enabled && dirty;
         let status_label = if has_pending {
-            "AWAITING SAVE CONFIRMATION"
+            t("conflict.editor.status.awaiting_save")
         } else if dirty {
-            "UNSAVED DRAFT"
+            t("conflict.editor.status.unsaved")
         } else {
-            "MATCHES WORKTREE"
+            t("conflict.editor.status.matches_worktree")
         };
         let status_color = if dirty { AMBER } else { MUTED };
         let save_focus = self.action_focus("action:save-conflict-draft", cx);
@@ -8606,19 +8683,19 @@ impl DesktopApp {
         let save_disabled_description = if self.working {
             t("topbar.disabled_operation")
         } else if has_pending {
-            "Disabled: confirm or cancel the pending save first."
+            t("conflict.editor.save_disabled.pending")
         } else {
-            "Disabled: edit the conflict file to create a draft first."
+            t("conflict.editor.save_disabled.clean")
         };
         let discard_disabled_description = if self.working {
             t("topbar.disabled_operation")
         } else {
-            "Disabled: there is no unsaved draft to discard."
+            t("conflict.editor.discard_disabled.clean")
         };
         let help = if !details.worktree_present {
-            "The working-tree file is missing on disk. Text saved here creates the file. The Git index stays unmerged, so you must still select Mark resolved afterward."
+            t("conflict.editor.help.missing")
         } else {
-            "Edit the conflict text here. Save changes writes only the working-tree file on disk; the Git index stays unmerged, so you must still select Mark resolved afterward."
+            t("conflict.editor.help.present")
         };
 
         let editor_input = div()
@@ -8627,7 +8704,7 @@ impl DesktopApp {
             .key_context("TextInput")
             .track_focus(&editor_focus)
             .role(gpui::Role::MultilineTextInput)
-            .aria_label("Conflict editor")
+            .aria_label(t("conflict.editor.aria"))
             .map(standard_actions(editor.clone()))
             .on_action({
                 let editor = editor.clone();
@@ -8667,11 +8744,15 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.request_save_conflict_draft(cx)))
-            .action_focus(&save_focus, gpui::Role::Button, "Save changes")
+            .action_focus(
+                &save_focus,
+                gpui::Role::Button,
+                t("conflict.editor.save_button"),
+            )
             .when(!save_enabled, |element| {
                 element.aria_description(save_disabled_description)
             })
-            .child("Save changes");
+            .child(t("conflict.editor.save_button"));
 
         let discard_button = div()
             .id("discard-conflict-draft-button")
@@ -8689,11 +8770,15 @@ impl DesktopApp {
                 element.cursor(CursorStyle::PointingHand)
             })
             .on_click(cx.listener(|this, _, _, cx| this.discard_conflict_draft(cx)))
-            .action_focus(&discard_focus, gpui::Role::Button, "Discard draft")
+            .action_focus(
+                &discard_focus,
+                gpui::Role::Button,
+                t("conflict.editor.discard_button"),
+            )
             .when(!discard_enabled, |element| {
                 element.aria_description(discard_disabled_description)
             })
-            .child("Discard draft");
+            .child(t("conflict.editor.discard_button"));
 
         let mut section = div()
             .id("conflict-editor")
@@ -8717,7 +8802,7 @@ impl DesktopApp {
                             .text_size(px(11.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(ACCENT))
-                            .child("CONFLICT EDITOR"),
+                            .child(t("conflict.editor.heading")),
                     )
                     .child(
                         div()
@@ -8776,16 +8861,19 @@ impl DesktopApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(0xffdcd7))
                     .whitespace_normal()
-                    .child(format!("Save these edits to {}?", details.path)),
+                    .child(tf(
+                        "conflict.save.heading",
+                        &[("path", details.path.as_str())],
+                    )),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(0xc9d1d9))
                     .whitespace_normal()
-                    .child(format!(
-                        "This replaces the working-tree file on disk with the confirmed draft ({} bytes). External edits made since the draft was loaded will be overwritten. The Git index stays unmerged, so you must still review the file and select Mark resolved afterward.",
-                        pending.text.len()
+                    .child(tf(
+                        "conflict.save.detail",
+                        &[("bytes", &pending.text.len().to_string())],
                     )),
             )
             .child(
@@ -8806,17 +8894,17 @@ impl DesktopApp {
                             .bg(rgb(PANEL_ALT))
                             .text_size(px(11.))
                             .text_color(rgb(TEXT))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_save_conflict_draft(cx)
-                            }))
-                            .action_focus(&cancel_focus, gpui::Role::Button, "Cancel save")
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.cancel_save_conflict_draft(cx)),
+                            )
+                            .action_focus(
+                                &cancel_focus,
+                                gpui::Role::Button,
+                                t("conflict.save.cancel_aria"),
+                            )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
                             .child(t("common.cancel")),
                     )
@@ -8831,19 +8919,19 @@ impl DesktopApp {
                             .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
                             .text_size(px(11.))
                             .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_save_conflict_draft(cx)
-                            }))
-                            .action_focus(&confirm_focus, gpui::Role::Button, "Confirm save")
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_save_conflict_draft(cx)),
+                            )
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                t("conflict.save.confirm_aria"),
+                            )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child("Confirm save"),
+                            .child(t("conflict.save.confirm_aria")),
                     ),
             )
             .into_any_element()
@@ -8868,15 +8956,15 @@ impl DesktopApp {
 
         let draft_dirty = self.unsaved_conflict_draft(cx);
         let help = if draft_dirty {
-            "TAKE SIDE: replace the working-tree file with one existing index stage. The index stays unmerged, and you must still select Mark resolved after reviewing it. Save or discard your conflict editor draft before taking a side."
+            t("conflict.take.help_dirty")
         } else {
-            "TAKE SIDE: replace the working-tree file with one existing index stage. The index stays unmerged, and you must still select Mark resolved after reviewing it."
+            t("conflict.take.help")
         };
         let mut buttons = div().flex().items_center().gap_2();
         if ours_available {
             let focus = self.action_focus("action:take-ours", cx);
             buttons = buttons.child(take_conflict_side_button(
-                "Take ours",
+                t("conflict.take.ours"),
                 ConflictStageViewKind::Ours,
                 details.path.clone(),
                 !self.working && !draft_dirty,
@@ -8887,7 +8975,7 @@ impl DesktopApp {
         if theirs_available {
             let focus = self.action_focus("action:take-theirs", cx);
             buttons = buttons.child(take_conflict_side_button(
-                "Take theirs",
+                t("conflict.take.theirs"),
                 ConflictStageViewKind::Theirs,
                 details.path.clone(),
                 !self.working && !draft_dirty,
@@ -8924,7 +9012,7 @@ impl DesktopApp {
         pending: &PendingConflictSide,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = pending.stage.label();
+        let label = conflict_side_label(pending.stage);
         let stage_number = pending.stage.number();
         let enabled = !self.working;
         let cancel_focus = self.action_focus("action:cancel-take-conflict-side", cx);
@@ -8946,15 +9034,22 @@ impl DesktopApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(0xffdcd7))
                     .whitespace_normal()
-                    .child(format!("Take {label} for {}?", details.path)),
+                    .child(tf(
+                        "conflict.take.heading",
+                        &[("label", label), ("path", details.path.as_str())],
+                    )),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(0xc9d1d9))
                     .whitespace_normal()
-                    .child(format!(
-                        "This replaces the working-tree file with the {label} (stage {stage_number}) index content. Your current unresolved edits to this file will be lost. The Git index stays unmerged, so you must still review the file and select Mark resolved afterward."
+                    .child(tf(
+                        "conflict.take.detail",
+                        &[
+                            ("label", label),
+                            ("stage_number", &stage_number.to_string()),
+                        ],
                     )),
             )
             .child(
@@ -8975,21 +9070,17 @@ impl DesktopApp {
                             .bg(rgb(PANEL_ALT))
                             .text_size(px(11.))
                             .text_color(rgb(TEXT))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_take_conflict_side(cx)
-                            }))
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.cancel_take_conflict_side(cx)),
+                            )
                             .action_focus(
                                 &cancel_focus,
                                 gpui::Role::Button,
-                                "Cancel take side",
+                                t("conflict.take.cancel_aria"),
                             )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
                             .child(t("common.cancel")),
                     )
@@ -9004,23 +9095,19 @@ impl DesktopApp {
                             .bg(rgb(if enabled { ACCENT_DARK } else { 0x1b2a3f }))
                             .text_size(px(11.))
                             .text_color(rgb(if enabled { 0xffffff } else { MUTED }))
-                            .when(enabled, |element| {
-                                element.cursor(CursorStyle::PointingHand)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_take_conflict_side(cx)
-                            }))
+                            .when(enabled, |element| element.cursor(CursorStyle::PointingHand))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_take_conflict_side(cx)),
+                            )
                             .action_focus(
                                 &confirm_focus,
                                 gpui::Role::Button,
-                                format!("Confirm take {label}"),
+                                tf("conflict.take.confirm_aria", &[("label", label)]),
                             )
                             .when(!enabled, |element| {
-                                element.aria_description(
-                                    t("topbar.disabled_operation"),
-                                )
+                                element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child(format!("Confirm take {label}")),
+                            .child(tf("conflict.take.confirm_aria", &[("label", label)])),
                     ),
             )
             .into_any_element()
@@ -9033,7 +9120,7 @@ impl DesktopApp {
                 .text_size(px(12.))
                 .text_color(rgb(MUTED))
                 .whitespace_normal()
-                .child("Git reports binary files differ for this conflict, so no combined text diff is available. Use Stages to inspect the file.")
+                .child(t("conflict.combined.binary"))
                 .into_any_element();
         }
         if diff.unmerged_path {
@@ -9041,7 +9128,7 @@ impl DesktopApp {
                 .text_size(px(12.))
                 .text_color(rgb(MUTED))
                 .whitespace_normal()
-                .child("Git reports an unmerged path but produced no combined diff (common for modify/delete conflicts). Use Stages to review the available sides.")
+                .child(t("conflict.combined.unmerged"))
                 .into_any_element();
         }
         if diff.hunks.is_empty() {
@@ -9049,7 +9136,7 @@ impl DesktopApp {
                 .text_size(px(12.))
                 .text_color(rgb(MUTED))
                 .whitespace_normal()
-                .child("Git produced no combined diff hunks for this path. Use Stages to review the index contents.")
+                .child(t("conflict.combined.empty"))
                 .into_any_element();
         }
 
@@ -9059,7 +9146,7 @@ impl DesktopApp {
                 .text_size(px(11.))
                 .text_color(rgb(MUTED))
                 .whitespace_normal()
-                .child("COMBINED DIFF (git diff --cc). Prefix columns follow the combined parent order; a standard two-parent conflict shows ours then theirs.")
+                .child(t("conflict.combined.heading"))
                 .into_any_element(),
         );
         for hunk in &diff.hunks {
@@ -9137,9 +9224,9 @@ impl DesktopApp {
         let message_focus = message_editor.read(cx).focus_handle.clone();
         let message_focused = message_focus.is_focused(window);
         let hint = if let Some(operation) = operation_in_progress {
-            format!(
-                "Finish or abort the {} from the operation banner before committing.",
-                operation.label()
+            tf(
+                "commit.hint.operation_in_progress",
+                &[("label", operation_label_text(operation))],
             )
         } else {
             commit_hint(staged, conflicts, self.amend && !unborn, unborn)
@@ -9185,21 +9272,21 @@ impl DesktopApp {
         let amend_disabled_description = if self.working {
             t("topbar.disabled_operation")
         } else if unborn {
-            "Disabled: the first commit cannot be amended."
+            t("commit.disabled.first_commit_cannot_amend")
         } else {
-            "Disabled: finish or abort the current operation first."
+            t("commit.disabled.operation_in_progress")
         };
         let commit_focus = self.action_focus("action:commit", cx);
         let commit_disabled_description = if self.working {
             t("topbar.disabled_operation")
         } else if operation_in_progress.is_some() {
-            "Disabled: finish or abort the current operation first."
+            t("commit.disabled.operation_in_progress")
         } else if conflicts > 0 {
-            "Disabled: resolve conflicted files before committing."
+            t("commit.disabled.conflicts")
         } else if !self.amend && staged == 0 {
-            "Disabled: stage files before committing."
+            t("commit.disabled.stage_files")
         } else {
-            "Disabled: this commit is not available."
+            t("commit.disabled.unavailable")
         };
         let checkbox = div()
             .id("amend-toggle")
@@ -9305,7 +9392,10 @@ impl DesktopApp {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(if staged > 0 { GREEN } else { MUTED }))
-                            .child(format!("{staged} staged")),
+                            .child(tf(
+                                "commit.staged_count",
+                                &[("staged", &staged.to_string())],
+                            )),
                     ),
             )
             .child(
@@ -9342,6 +9432,7 @@ impl DesktopApp {
     ) -> AnyElement {
         let conflict_count = view.files.iter().filter(|file| file.conflicted).count();
         let label = operation.label();
+        let label_text = operation_label_text(operation);
         let title = operation_title(operation);
         let rebase_pause = (operation == RepositoryOperationView::Rebase)
             .then_some(view.rebase_pause.as_ref())
@@ -9349,12 +9440,18 @@ impl DesktopApp {
         let pause_kind = rebase_pause.map(|pause| pause.kind);
         let commit_description =
             |pause: &ghd_contracts::RebasePauseView| match (&pause.commit_oid, &pause.subject) {
-                (Some(oid), Some(subject)) => {
-                    format!("commit {} \"{subject}\"", short_oid(oid))
+                (Some(oid), Some(subject)) => tf(
+                    "operation.pause.commit_with_subject",
+                    &[("short", &short_oid(oid)), ("subject", subject.as_str())],
+                ),
+                (Some(oid), None) => {
+                    tf("operation.pause.commit_only", &[("short", &short_oid(oid))])
                 }
-                (Some(oid), None) => format!("commit {}", short_oid(oid)),
-                (None, Some(subject)) => format!("the commit with subject \"{subject}\""),
-                (None, None) => "the current step".to_owned(),
+                (None, Some(subject)) => tf(
+                    "operation.pause.commit_by_subject",
+                    &[("subject", subject.as_str())],
+                ),
+                (None, None) => t("operation.pause.current_step").to_owned(),
             };
         let mut column = div().flex().flex_col().gap_2().child(
             div()
@@ -9366,14 +9463,12 @@ impl DesktopApp {
                         .text_size(px(13.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(rgb(AMBER))
-                        .child(format!("{title} in progress")),
+                        .child(tf("operation.banner.in_progress", &[("title", title)])),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child(format!("{conflict_count} conflicted file(s)")),
-                ),
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(tf(
+                    "operation.banner.conflicted_count",
+                    &[("count", &conflict_count.to_string())],
+                ))),
         );
         if let Some(kind) = pause_kind
             && let Some(chip) = rebase_pause_chip(kind)
@@ -9403,86 +9498,71 @@ impl DesktopApp {
         {
             column = column.child(self.render_operation_control_confirmation(pending, cx));
         } else {
-            let conflict_detail = if conflict_count > 0 {
-                format!(
-                    "{conflict_count} conflicted file(s) remain. Resolve them in your editor, then use Mark resolved on each file. Continue requires no conflicts. Quit and Abort are available while conflicts remain, and Skip can discard the current step."
-                )
-            } else {
-                format!(
-                    "No conflicted files remain. Review staged changes, then Continue {label}, quit, or abort. Skip discards the current step."
-                )
+            let count = conflict_count.to_string();
+            let conflict_detail = match (conflict_count > 0, operation) {
+                (true, RepositoryOperationView::Merge) => tf(
+                    "operation.banner.conflicted_detail_merge",
+                    &[("count", &count)],
+                ),
+                (true, _) => tf("operation.banner.conflicted_detail", &[("count", &count)]),
+                (false, RepositoryOperationView::Merge) => tf(
+                    "operation.banner.clean_detail_merge",
+                    &[("label", label_text)],
+                ),
+                (false, _) => tf("operation.banner.clean_detail", &[("label", label_text)]),
             };
             let detail = match (operation, pause_kind) {
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Edit)) => {
                     let commit = rebase_pause
                         .map(commit_description)
-                        .unwrap_or_else(|| "the current step".to_owned());
-                    format!(
-                        "Rebase is paused for edit at {commit}. Git has already applied this commit at HEAD and is waiting for you to amend it. Review or edit files with your editor, stage any changes, then Continue. Use Abort to return to the pre-rebase branch. Skip is hidden at edit stops because Git's --skip does not drop this commit."
-                    )
+                        .unwrap_or_else(|| t("operation.pause.current_step").to_owned());
+                    tf("operation.pause.detail.edit", &[("commit", &commit)])
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Reword)) => {
                     let commit = rebase_pause
                         .map(commit_description)
-                        .unwrap_or_else(|| "the current step".to_owned());
-                    format!(
-                        "Rebase is paused at a reword step for {commit}; Git's message editor did not finish. The editor below starts with Git's prepared message. Edit it and select Apply message & continue to replace only this commit's message (its tree and author stay unchanged) and resume. Skip is hidden at reword stops because Git's --skip does not drop this commit."
-                    )
+                        .unwrap_or_else(|| t("operation.pause.current_step").to_owned());
+                    tf("operation.pause.detail.reword", &[("commit", &commit)])
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Squash)) => {
                     let commit = rebase_pause
                         .and_then(|pause| pause.commit_oid.as_deref())
-                        .map(short_oid)
-                        .map(|oid| format!("commit {oid}"))
-                        .unwrap_or_else(|| "the current commit".to_owned());
-                    format!(
-                        "Rebase is paused at a squash step for {commit}; its changes are staged and Git's combined-message editor did not finish. Edit the prepared message below and select Apply message & continue to fold the staged changes into the previous commit with that message (the first commit's author is preserved) and resume. Lines starting with # are removed. Skip is hidden at squash stops because Git's --skip does not drop this commit."
-                    )
+                        .map(|oid| tf("operation.pause.commit_only", &[("short", &short_oid(oid))]))
+                        .unwrap_or_else(|| t("operation.pause.current_commit").to_owned());
+                    tf("operation.pause.detail.squash", &[("commit", &commit)])
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::FixupMessage)) => {
                     let commit = rebase_pause
                         .and_then(|pause| pause.commit_oid.as_deref())
-                        .map(short_oid)
-                        .map(|oid| format!("commit {oid}"))
-                        .unwrap_or_else(|| "the current commit".to_owned());
-                    format!(
-                        "Rebase is paused at a fixup -c step for {commit}; its changes are staged and Git's message editor did not finish. The editor below starts with Git's prepared message for this commit (the previous commit's message is commented out). Edit it and select Apply message & continue to fold the staged changes into the previous commit with that message (the previous commit's author is preserved) and resume. Lines starting with # are removed. Skip is hidden at fixup -c stops because Git's --skip does not drop this commit."
+                        .map(|oid| tf("operation.pause.commit_only", &[("short", &short_oid(oid))]))
+                        .unwrap_or_else(|| t("operation.pause.current_commit").to_owned());
+                    tf(
+                        "operation.pause.detail.fixup_message",
+                        &[("commit", &commit)],
                     )
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::Break)) => {
-                    "Rebase is paused at a break instruction. Inspect the repository, then Continue to resume. Skip is hidden at break stops because Git's --skip acts like Continue here.".to_owned()
+                    t("operation.pause.detail.break").to_owned()
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::ExecFailed)) => {
-                    let command = rebase_pause
-                        .and_then(|pause| pause.subject.as_deref())
-                        .map(|command| format!(" (`exec {command}`)"))
-                        .unwrap_or_default();
-                    format!(
-                        "Rebase is paused because an exec command failed{command}. Git has already replayed the commits before this instruction. Inspect or fix the cause, then Continue to resume at the next todo instruction; Git does not rerun the failed exec command on Continue. Skip is hidden at exec failure stops."
-                    )
+                    match rebase_pause.and_then(|pause| pause.subject.as_deref()) {
+                        Some(command) => tf(
+                            "operation.pause.detail.exec_failed_with_command",
+                            &[("command", command)],
+                        ),
+                        None => t("operation.pause.detail.exec_failed").to_owned(),
+                    }
                 }
                 (RepositoryOperationView::Rebase, Some(RebasePauseKindView::EmptyCommit)) => {
                     let commit = rebase_pause
                         .map(commit_description)
-                        .unwrap_or_else(|| "the current step".to_owned());
-                    format!(
-                        "Rebase is stopped because {commit} became empty: there is no conflict and nothing staged to commit. Continue drops this empty commit and continues; Skip also drops it. Keep empty & continue creates an empty commit from the stopped commit's message and author, then resumes."
+                        .unwrap_or_else(|| t("operation.pause.current_step").to_owned());
+                    tf(
+                        "operation.pause.detail.empty_commit",
+                        &[("commit", &commit)],
                     )
                 }
                 _ => conflict_detail,
-            };
-            let detail = if operation == RepositoryOperationView::Merge {
-                detail
-                    .replace(
-                        ", and Skip can discard the current step",
-                        ". Skip is not available for merge",
-                    )
-                    .replace(
-                        " Skip discards the current step.",
-                        " Skip is not available for merge.",
-                    )
-            } else {
-                detail
             };
             column = column.child(
                 div()
@@ -9511,9 +9591,9 @@ impl DesktopApp {
                         | RebasePauseKindView::FixupMessage
                 )
             }) {
-                "Apply message & continue".to_owned()
+                t("operation.banner.apply_message").to_owned()
             } else {
-                format!("Continue {label}")
+                tf("operation.banner.continue", &[("label", label_text)])
             };
             let continue_id = format!("continue-{label}-button");
             let continue_debug = continue_id.clone();
@@ -9532,8 +9612,12 @@ impl DesktopApp {
             let continue_disabled_description = if self.working {
                 action_disabled_description
             } else {
-                "Disabled: resolve all conflicted files before continuing."
+                t("operation.banner.disabled_conflicts")
             };
+            let keep_empty_label = t("operation.banner.keep_empty");
+            let skip_label = tf("operation.banner.skip", &[("label", label_text)]);
+            let quit_label = tf("operation.banner.quit", &[("label", label_text)]);
+            let abort_label = tf("operation.banner.abort", &[("label", label_text)]);
             let mut actions = div().flex().flex_wrap().items_center().gap_2().child(
                 div()
                     .id(continue_id)
@@ -9580,15 +9664,11 @@ impl DesktopApp {
                         .on_click(
                             cx.listener(|this, _, _, cx| this.request_keep_empty_rebase_commit(cx)),
                         )
-                        .action_focus(
-                            &keep_empty_focus,
-                            gpui::Role::Button,
-                            "Keep empty & continue",
-                        )
+                        .action_focus(&keep_empty_focus, gpui::Role::Button, keep_empty_label)
                         .when(!keep_enabled, |element| {
                             element.aria_description(action_disabled_description)
                         })
-                        .child("Keep empty & continue"),
+                        .child(keep_empty_label),
                 );
             }
             if operation != RepositoryOperationView::Merge
@@ -9613,15 +9693,11 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_skip_operation_confirmation(cx)
                         }))
-                        .action_focus(
-                            &skip_focus,
-                            gpui::Role::Button,
-                            format!("Skip {label} step"),
-                        )
+                        .action_focus(&skip_focus, gpui::Role::Button, skip_label.clone())
                         .when(!action_enabled, |element| {
                             element.aria_description(action_disabled_description)
                         })
-                        .child(format!("Skip {label} step")),
+                        .child(skip_label),
                 );
             }
             actions = actions
@@ -9644,11 +9720,11 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_quit_operation_confirmation(cx)
                         }))
-                        .action_focus(&quit_focus, gpui::Role::Button, format!("Quit {label}"))
+                        .action_focus(&quit_focus, gpui::Role::Button, quit_label.clone())
                         .when(!action_enabled, |element| {
                             element.aria_description(action_disabled_description)
                         })
-                        .child(format!("Quit {label}")),
+                        .child(quit_label),
                 )
                 .child(
                     div()
@@ -9669,11 +9745,11 @@ impl DesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.request_abort_operation_confirmation(cx)
                         }))
-                        .action_focus(&abort_focus, gpui::Role::Button, format!("Abort {label}"))
+                        .action_focus(&abort_focus, gpui::Role::Button, abort_label.clone())
                         .when(!action_enabled, |element| {
                             element.aria_description(action_disabled_description)
                         })
-                        .child(format!("Abort {label}")),
+                        .child(abort_label),
                 );
             column = column.child(actions);
         }
@@ -9701,18 +9777,18 @@ impl DesktopApp {
     ) -> AnyElement {
         let (heading, description, input_id) = match kind {
             RebasePauseKindView::Squash => (
-                "SQUASH MESSAGE",
-                "Applying the message folds the staged squash changes into the previous commit and preserves that commit's author. Lines starting with # are removed.",
+                t("operation.pause.message.heading.squash"),
+                t("operation.pause.message.description.squash"),
                 "squash-message-input",
             ),
             RebasePauseKindView::FixupMessage => (
-                "FIXUP MESSAGE",
-                "Applying the message folds the staged fixup -c changes into the previous commit and preserves that commit's author. Git's prepared message starts from this commit's message; lines starting with # are removed.",
+                t("operation.pause.message.heading.fixup_message"),
+                t("operation.pause.message.description.fixup_message"),
                 "fixup-message-input",
             ),
             _ => (
-                "REWORD MESSAGE",
-                "Only the commit message is replaced. The commit's tree and author are preserved.",
+                t("operation.pause.message.heading.reword"),
+                t("operation.pause.message.description.reword"),
                 "reword-message-input",
             ),
         };
@@ -9781,6 +9857,8 @@ impl DesktopApp {
         let operation = pending.operation();
         let label = operation.label();
         let action = pending.action_label();
+        let label_text = operation_label_text(operation);
+        let action_text = pending.action_label_text();
         let cancel_id = format!("cancel-{action}-{label}");
         let cancel_debug = cancel_id.clone();
         let confirm_id = format!("confirm-{action}-{label}");
@@ -9789,54 +9867,40 @@ impl DesktopApp {
         let confirm_focus = self.action_focus(&format!("action:{confirm_id}"), cx);
         let (heading, detail, confirm_label, confirm_color) = match pending {
             PendingOperationControl::Abort(_) => (
-                format!("Abort the current {label}?"),
-                format!(
-                    "Abort the current {label} and restore the pre-operation working tree? Conflict resolution progress will be lost."
-                ),
-                "Confirm abort",
+                tf("operation.control.abort_heading", &[("label", label_text)]),
+                tf("operation.control.abort_detail", &[("label", label_text)]),
+                t("operation.control.confirm_abort"),
                 0x8b2c2c,
             ),
             PendingOperationControl::Skip(_) => {
                 let detail = match operation {
-                    RepositoryOperationView::Rebase => {
-                        "Git will discard the conflict state for this patch, skip the current patch, and continue replaying the remaining commits. Your conflict edits may be lost, and Git may pause again on a later conflict."
-                    }
+                    RepositoryOperationView::Rebase => t("operation.control.skip_detail.rebase"),
                     RepositoryOperationView::CherryPick => {
-                        "Git will discard this cherry-pick's conflict state and skip the current commit, continuing with any remaining commits. The skipped commit's changes are not applied to the current branch."
+                        t("operation.control.skip_detail.cherry_pick")
                     }
-                    RepositoryOperationView::Revert => {
-                        "Git will discard this revert's conflict state and skip the current step, continuing with any remaining commits. The skipped commit is not reverted."
-                    }
-                    RepositoryOperationView::Merge => {
-                        "Skip is not available for merge. Cancel and choose Continue or Abort."
-                    }
+                    RepositoryOperationView::Revert => t("operation.control.skip_detail.revert"),
+                    RepositoryOperationView::Merge => t("operation.control.skip_detail.merge"),
                 };
                 (
-                    format!("Skip the current {label} step?"),
+                    tf("operation.control.skip_heading", &[("label", label_text)]),
                     detail.to_owned(),
-                    "Confirm skip",
+                    t("operation.control.confirm_skip"),
                     ACCENT_DARK,
                 )
             }
             PendingOperationControl::Quit(_) => {
                 let detail = match operation {
-                    RepositoryOperationView::Merge => {
-                        "Quit forgets the merge in progress but leaves the index and working tree exactly as they are, including conflicts. The branch and HEAD are unchanged, but this app will no longer offer Continue or Abort. You will need to finish or recover with Git CLI."
-                    }
-                    RepositoryOperationView::Rebase => {
-                        "Quit stops tracking the rebase but does not restore the original branch. HEAD remains where it is (usually detached), and the index and working tree are left unchanged, including conflicts. This app will no longer offer Continue or Abort; you must recover the branch with Git."
-                    }
+                    RepositoryOperationView::Merge => t("operation.control.quit_detail.merge"),
+                    RepositoryOperationView::Rebase => t("operation.control.quit_detail.rebase"),
                     RepositoryOperationView::CherryPick => {
-                        "Quit forgets the cherry-pick in progress but leaves the current branch, index, and working tree unchanged, including conflicts or staged changes. This app will no longer offer Continue or Abort; recover or finish with Git CLI."
+                        t("operation.control.quit_detail.cherry_pick")
                     }
-                    RepositoryOperationView::Revert => {
-                        "Quit forgets the revert in progress but leaves the current branch, index, and working tree unchanged, including conflicts or staged changes. This app will no longer offer Continue or Abort; recover or finish with Git CLI."
-                    }
+                    RepositoryOperationView::Revert => t("operation.control.quit_detail.revert"),
                 };
                 (
-                    format!("Quit the current {label}?"),
+                    tf("operation.control.quit_heading", &[("label", label_text)]),
                     detail.to_owned(),
-                    "Confirm quit",
+                    t("operation.control.confirm_quit"),
                     0x8b5a2c,
                 )
             }
@@ -9885,7 +9949,10 @@ impl DesktopApp {
                             .action_focus(
                                 &cancel_focus,
                                 gpui::Role::Button,
-                                format!("Cancel {action} {label}"),
+                                tf(
+                                    "operation.control.cancel_aria",
+                                    &[("action", action_text), ("label", label_text)],
+                                ),
                             )
                             .when(self.working, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
@@ -9925,7 +9992,7 @@ impl DesktopApp {
             .repository
             .as_ref()
             .and_then(|repository| repository.branch.head.clone())
-            .unwrap_or_else(|| "the current branch".to_owned());
+            .unwrap_or_else(|| t("operation.current_branch").to_owned());
         let (heading, detail) = match pending {
             PendingOperationStart::Rebase {
                 branch_full_name,
@@ -9934,11 +10001,16 @@ impl DesktopApp {
                 let target = branch_full_name
                     .strip_prefix("refs/heads/")
                     .unwrap_or(branch_full_name);
-                let empty_note = rebase_empty_mode_confirmation(*empty_mode);
+                let body_key = match empty_mode {
+                    RebaseEmptyMode::Drop => "operation.confirm.rebase_body.drop",
+                    RebaseEmptyMode::Keep => "operation.confirm.rebase_body.keep",
+                    RebaseEmptyMode::Stop => "operation.confirm.rebase_body.stop",
+                };
                 (
-                    "Rebase the current branch?",
-                    format!(
-                        "Rebase {current} onto {target}? Commits on {current} are replayed onto {target}, which rewrites history. {empty_note} If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    t("operation.confirm.rebase_heading"),
+                    tf(
+                        body_key,
+                        &[("current", current.as_str()), ("target", target)],
                     ),
                 )
             }
@@ -9952,16 +10024,21 @@ impl DesktopApp {
                     .iter()
                     .find(|commit| commit.oid == *commit_oid)
                     .map(|commit| commit.subject.clone())
-                    .unwrap_or_else(|| "(commit no longer listed)".to_owned());
-                let allow_empty_note = if *allow_empty {
-                    " Git will receive --allow-empty, so a commit that was already empty is preserved instead of rejected."
+                    .unwrap_or_else(|| t("operation.confirm.commit_no_longer_listed").to_owned());
+                let body_key = if *allow_empty {
+                    "operation.confirm.cherry_body.allow_empty"
                 } else {
-                    ""
+                    "operation.confirm.cherry_body.plain"
                 };
                 (
-                    "Cherry-pick this commit?",
-                    format!(
-                        "Cherry-pick {short} \"{subject}\" into {current}?{allow_empty_note} If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    t("operation.confirm.cherry_heading"),
+                    tf(
+                        body_key,
+                        &[
+                            ("short", short.as_str()),
+                            ("subject", subject.as_str()),
+                            ("current", current.as_str()),
+                        ],
                     ),
                 )
             }
@@ -9973,20 +10050,26 @@ impl DesktopApp {
                 let oldest = commit_oids
                     .first()
                     .map(|oid| short_oid(oid))
-                    .unwrap_or_else(|| "(unknown)".to_owned());
+                    .unwrap_or_else(|| t("operation.confirm.unknown_oid").to_owned());
                 let newest = commit_oids
                     .last()
                     .map(|oid| short_oid(oid))
-                    .unwrap_or_else(|| "(unknown)".to_owned());
-                let allow_empty_note = if *allow_empty {
-                    " Git will receive --allow-empty so commits that were already empty are preserved."
+                    .unwrap_or_else(|| t("operation.confirm.unknown_oid").to_owned());
+                let body_key = if *allow_empty {
+                    "operation.confirm.range_body.allow_empty"
                 } else {
-                    ""
+                    "operation.confirm.range_body.plain"
                 };
                 (
-                    "Cherry-pick this commit range?",
-                    format!(
-                        "Cherry-pick {count} commits into {current}, oldest to newest ({oldest} → {newest})? Git applies each commit in sequence and may pause on a conflict.{allow_empty_note} Use the operation banner's Continue, Skip, Quit, or Abort then."
+                    t("operation.confirm.range_heading"),
+                    tf(
+                        body_key,
+                        &[
+                            ("count", &count.to_string()),
+                            ("current", current.as_str()),
+                            ("oldest", oldest.as_str()),
+                            ("newest", newest.as_str()),
+                        ],
                     ),
                 )
             }
@@ -9997,11 +10080,16 @@ impl DesktopApp {
                     .iter()
                     .find(|commit| commit.oid == *commit_oid)
                     .map(|commit| commit.subject.clone())
-                    .unwrap_or_else(|| "(commit no longer listed)".to_owned());
+                    .unwrap_or_else(|| t("operation.confirm.commit_no_longer_listed").to_owned());
                 (
-                    "Revert this commit?",
-                    format!(
-                        "Create a revert commit for {short} \"{subject}\" on {current}? If Git pauses on conflicts, use the operation banner to Continue, Skip, Quit, or Abort."
+                    t("operation.confirm.revert_heading"),
+                    tf(
+                        "operation.confirm.revert_body",
+                        &[
+                            ("short", short.as_str()),
+                            ("subject", subject.as_str()),
+                            ("current", current.as_str()),
+                        ],
                     ),
                 )
             }
@@ -10060,7 +10148,7 @@ impl DesktopApp {
                             .action_focus(
                                 &cancel_focus,
                                 gpui::Role::Button,
-                                "Cancel start operation",
+                                t("operation.confirm.cancel_aria"),
                             )
                             .when(!enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
@@ -10082,11 +10170,15 @@ impl DesktopApp {
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.confirm_start_operation(cx)),
                             )
-                            .action_focus(&confirm_focus, gpui::Role::Button, "Confirm operation")
+                            .action_focus(
+                                &confirm_focus,
+                                gpui::Role::Button,
+                                t("operation.confirm.confirm_aria"),
+                            )
                             .when(!enabled, |element| {
                                 element.aria_description(t("topbar.disabled_operation"))
                             })
-                            .child("Confirm operation"),
+                            .child(t("operation.confirm.confirm_aria")),
                     ),
             )
             .into_any_element()
