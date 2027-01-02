@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ghd_application::{AppError, RepositoryService};
 use ghd_contracts::{
@@ -14,16 +15,18 @@ use ghd_domain::{DiffLineSelection, RebaseEmptyMode, RebaseTodoAction, RebaseTod
 use ghd_infra::GitCliEngine;
 use ghd_infra::registry::{Registry, RegistryError, RepositoryId, RepositoryRecord};
 use gpui::{
-    AnyElement, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle, KeyBinding,
-    Render, ScrollHandle, StyleRefinement, Subscription, Window, WindowBounds, WindowOptions,
-    actions, deferred, div, prelude::*, px, rgb, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, CursorStyle, ElementId, Entity, FocusHandle,
+    KeyBinding, Render, ScrollHandle, StyleRefinement, Subscription, Window, WindowBounds,
+    WindowOptions, actions, deferred, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
 mod i18n;
+mod single_instance;
 mod text_editor;
 
 use i18n::{Locale, detect_system_locale, set_locale, t, tf};
+use single_instance::{InstanceMessage, PrimaryInstance, Startup};
 use text_editor::{Editor, bind_text_editor_keys, standard_actions};
 
 actions!(
@@ -224,6 +227,7 @@ struct DesktopApp {
     working: bool,
     repository_picker_open: bool,
     repository_switcher_open: bool,
+    window_handle: Option<AnyWindowHandle>,
     registry_backup_dialog_open: bool,
     pending_registry_restore: Option<PathBuf>,
     writing: bool,
@@ -477,6 +481,7 @@ impl DesktopApp {
             working: false,
             repository_picker_open: false,
             repository_switcher_open: false,
+            window_handle: Some(window.window_handle()),
             registry_backup_dialog_open: false,
             pending_registry_restore: None,
             writing: false,
@@ -562,6 +567,72 @@ impl DesktopApp {
         }
         self.status_message = tf("language.changed", &[("language", locale.native_name())]);
         cx.notify();
+    }
+
+    /// Starts polling the single-instance listener from the UI thread. The
+    /// listener thread only queues authenticated messages; this task is where
+    /// they are applied to the UI, so window activation, path changes, and
+    /// repository opens stay on the GPUI context.
+    fn start_single_instance_polling(
+        &mut self,
+        primary: Arc<PrimaryInstance>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let messages = primary.take_messages();
+                if messages.is_empty() {
+                    continue;
+                }
+                let result = this.update(cx, |app, cx| {
+                    for message in messages {
+                        app.handle_instance_message(message, cx);
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Applies one message forwarded by a second launch: bring the existing
+    /// window forward, then optionally open the path through the normal UI
+    /// open flow. A second launch never writes Git state directly, and while a
+    /// repository operation is in flight the path request is refused visibly
+    /// instead of being queued or interleaved with the running operation.
+    fn handle_instance_message(&mut self, message: InstanceMessage, cx: &mut Context<Self>) {
+        if let Some(handle) = self.window_handle {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        let Some(path) = message.path else {
+            return;
+        };
+        if self.working {
+            let path = path.to_string_lossy();
+            self.error = Some(UiError::local(
+                "repository_busy",
+                format!(
+                    "A second launch asked to open {path}, but a repository operation is still running."
+                ),
+                "Wait for the current operation to finish, then open that repository again.",
+            ));
+            self.status_message =
+                "Another launch could not open its repository while an operation is running."
+                    .into();
+            cx.notify();
+            return;
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        self.path_value.update(cx, |value, cx| {
+            *value = path_text;
+            cx.notify();
+        });
+        self.open_repository(cx);
     }
 
     /// Records a successfully opened repository and makes it the startup
@@ -10382,7 +10453,11 @@ fn bind_keys(cx: &mut App) {
     bind_text_editor_keys(cx);
 }
 
-fn registry_database_path() -> Option<PathBuf> {
+/// Per-user directory holding the registry database and the single-instance
+/// endpoint (`%LOCALAPPDATA%\Desktop Rust` on Windows,
+/// `~/Library/Application Support/Desktop Rust` on macOS, XDG data home
+/// elsewhere).
+fn application_data_dir() -> Option<PathBuf> {
     let data_dir = if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
@@ -10401,11 +10476,11 @@ fn registry_database_path() -> Option<PathBuf> {
                     .map(|home| PathBuf::from(home).join(".local").join("share"))
             })
     }?;
-    Some(
-        data_dir
-            .join(REGISTRY_APP_DIR_NAME)
-            .join(REGISTRY_FILE_NAME),
-    )
+    Some(data_dir.join(REGISTRY_APP_DIR_NAME))
+}
+
+fn registry_database_path() -> Option<PathBuf> {
+    application_data_dir().map(|directory| directory.join(REGISTRY_FILE_NAME))
 }
 
 fn saved_repository_path(registry: &Registry) -> Result<Option<PathBuf>, RegistryError> {
@@ -10437,6 +10512,23 @@ fn choose_initial_repository(
 
 fn main() {
     let explicit_path = std::env::args().nth(1);
+    // Claim the single-instance endpoint before opening the registry. A
+    // secondary launch hands its optional repository path to the existing
+    // process and exits without touching SQLite or Git.
+    let primary_instance = match application_data_dir() {
+        Some(data_dir) => {
+            let message = InstanceMessage::from_cli(explicit_path.as_deref());
+            match single_instance::acquire(&data_dir, message) {
+                Ok(Startup::Primary(primary)) => Some(Arc::new(primary)),
+                Ok(Startup::Secondary) => return,
+                Err(error) => {
+                    eprintln!("single-instance coordination unavailable: {error}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     let (registry, mut registry_error) = match registry_database_path() {
         Some(path) => match Registry::open(&path) {
             Ok(registry) => (Some(registry), None),
@@ -10498,6 +10590,9 @@ fn main() {
             move |window, cx| {
                 let app =
                     cx.new(|cx| DesktopApp::new_with_registry(window, cx, initial_path, registry));
+                if let Some(primary) = primary_instance {
+                    app.update(cx, |app, cx| app.start_single_instance_polling(primary, cx));
+                }
                 if let Some(error) = registry_error {
                     app.update(cx, |app, cx| {
                         app.error = Some(UiError::local(
@@ -18338,6 +18433,98 @@ mod tests {
             accessibility_node(nodes, "Open repository")["aria"]["role"],
             "Button"
         );
+    }
+
+    #[gpui::test]
+    async fn forwarded_instance_path_opens_repository_via_gpui(cx: &mut TestAppContext) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let repo_path = repository.path().to_path_buf();
+        let (app, cx) = add_app(cx);
+        assert!(app_state(&app, cx, |app| app.repository.is_none()));
+
+        app.update(cx, |app, cx| {
+            app.handle_instance_message(
+                InstanceMessage {
+                    path: Some(repo_path.clone()),
+                },
+                cx,
+            );
+        });
+        assert_idle(&app, cx);
+
+        let (view, error, path_value) = app.read_with(cx, |app, cx| {
+            (
+                app.repository.clone(),
+                app.error.clone(),
+                app.path_value.read(cx).clone(),
+            )
+        });
+        assert!(
+            error.is_none(),
+            "forwarded repository open failed: {error:?}"
+        );
+        assert!(
+            view.is_some(),
+            "a forwarded path should open through the normal repository flow"
+        );
+        assert_eq!(path_value, repo_path.to_string_lossy());
+    }
+
+    #[gpui::test]
+    async fn forwarded_instance_focus_only_and_busy_requests_leave_the_ui_state_alone_via_gpui(
+        cx: &mut TestAppContext,
+    ) {
+        let repository = GitFixture::new();
+        repository.write("notes.txt", "base\n");
+        repository.commit("base");
+        let repo_path = repository.path().to_path_buf();
+        let (app, cx) = add_app(cx);
+        let initial_path = app.read_with(cx, |app, cx| app.path_value.read(cx).clone());
+
+        app.update(cx, |app, cx| {
+            app.handle_instance_message(InstanceMessage { path: None }, cx);
+        });
+        cx.run_until_parked();
+        let (path_after_focus, repository_after_focus, error_after_focus) =
+            app.read_with(cx, |app, cx| {
+                (
+                    app.path_value.read(cx).clone(),
+                    app.repository.clone(),
+                    app.error.clone(),
+                )
+            });
+        assert_eq!(path_after_focus, initial_path);
+        assert!(repository_after_focus.is_none());
+        assert!(error_after_focus.is_none());
+
+        app.update(cx, |app, cx| {
+            app.working = true;
+            app.handle_instance_message(
+                InstanceMessage {
+                    path: Some(repo_path.clone()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let (error, path_after_busy, repository_after_busy) = app.read_with(cx, |app, cx| {
+            (
+                app.error.clone(),
+                app.path_value.read(cx).clone(),
+                app.repository.clone(),
+            )
+        });
+        let error = error.expect("a busy primary should refuse the forwarded path visibly");
+        assert_eq!(error.code, "repository_busy");
+        assert!(error.message.contains("still running"));
+        assert_eq!(
+            path_after_busy, initial_path,
+            "a refused forwarded path must not replace the path field"
+        );
+        assert!(repository_after_busy.is_none());
+        app.update(cx, |app, _| app.working = false);
     }
 
     #[gpui::test]

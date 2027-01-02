@@ -20,6 +20,12 @@ cargo build -p ghd-desktop
 The same checks run on Windows and macOS in
 [the Rust workspace workflow](.github/workflows/rust.yml).
 
+Release packaging is a separate manual workflow described in the
+[packaging README](packaging/README.md) and [ADR-0004](docs/adr/0004-release-packaging.md).
+The Windows scripts target PowerShell 5.1, use `--locked`, and never delete the
+target directory; `.github/workflows/release.yml` is manual-only and does not
+replace `rust.yml`.
+
 ## Testing
 
 The desktop crate enables GPUI's `test-support` feature for tests. Its
@@ -293,6 +299,17 @@ or desktop automation. Covered flows:
   restored; set an unsupported `ui.locale` value and verify English is used.
   Verify the long operation/help text that is still outside the catalog remains
   readable English rather than blank.
+- Single-instance check: start the app once, then start a second process with
+  no arguments. Verify the second process exits without a second window and the
+  first window stays open. Start a second process with a repository path while
+  another repository is open: the existing window should open the requested
+  path and the registry should record it. With no argument, the path and
+  repository must stay unchanged. While a repository operation is running,
+  start a second process with a path: verify the visible `repository_busy`
+  error names that path and the current path/repository do not change (the
+  request is refused, not queued). Kill the first process and start again to
+  check the stale lock is reclaimed. Also verify losing the existing window is
+  brought forward, and restore it if it was minimised.
 
 The SQLite registry tests cover transactional migrations and rollback, reopen
 persistence, repository CRUD/duplicate path handling/alias/recent ordering,
@@ -319,6 +336,17 @@ English, zh-CN, ja and ko, check the registry preference is written immediately,
 restore a saved locale at startup, and fall back to English for an unsupported
 preference. English catalog values mirror the pre-i18n literals, so the default
 UI and existing English assertions stay unchanged.
+
+The `single_instance` unit tests cover loopback message forwarding, focus-only
+messages, a wrong token being rejected, stale/unreadable lock replacement,
+relative path absolutisation, lock ownership on drop, and release after the
+primary is dropped. Two GPUI tests cover applying a forwarded path through the
+normal open flow and leaving path/repository/error alone for focus-only and
+`working` requests. `cargo test -p ghd-desktop instance` runs these alongside
+the existing repository-switcher tests. A disposable real two-process smoke
+check is recorded in [implementation progress](docs/implementation-progress.md);
+it redirects `LOCALAPPDATA`/`APPDATA` to a temp profile and must never use the
+live registry.
 
 CI runs the same `cargo test --workspace` command on Windows and macOS. The
 repository uses SHA-256 object IDs, so the workflow uses
@@ -350,7 +378,7 @@ composition and screen-reader playback remain manual follow-ups.
 - `crates/application` — `RepositoryService`, `RepositoryCoordinator`, write preconditions/optimistic revision validation, and the `GitEngine` port
 - `crates/contracts` — serializable view models and `CommandError` boundary types
 - `crates/infra` — system Git CLI adapter, parsers, real-repository integration tests, and the SQLite repository-registry/preferences persistence layer wired into desktop startup/open flows
-- `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, app-wide keyboard/accessibility activation, and runtime i18n (`src/i18n.rs` plus `locales/*.json`)
+- `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, app-wide keyboard/accessibility activation, runtime i18n (`src/i18n.rs` plus `locales/*.json`), and single-instance coordination (`src/single_instance.rs`)
 - `docs` — architecture decisions, migration plan, roadmap, parity matrix, and implementation progress
 
 The GPUI event handlers validate local input, run Git use cases on a Tokio
@@ -385,6 +413,43 @@ button labels; long operation explanations, action banners, Git error/status
 messages, and some dialog copy remain English. See
 [ADR-0003](docs/adr/0003-runtime-i18n.md) and the known-boundary entry in
 [implementation progress](docs/implementation-progress.md).
+
+## Single instance
+
+`apps/desktop/src/single_instance.rs` owns coordination and has no GUI imports.
+The first process binds a loopback `127.0.0.1:0` listener and atomically writes
+`single-instance.lock` (port plus a per-process token) in the app-data
+directory. Later launches send a newline-delimited JSON `{token, path}` to that
+endpoint and exit 0 without opening the registry, creating a window, or running
+Git; `main` acquires the endpoint before opening the registry. The UI thread
+polls the queue, calls `Window::activate_window()` on the stored
+`AnyWindowHandle`, and for a path sets the path model and reuses
+`open_repository`. Stale locks are reclaimed only after a refused connection,
+an unreadable lock after retries, or a rejected token, and only if the file
+contents still match what was observed. While `working`, a forwarded path is
+refused with `repository_busy` rather than queued. See
+[ADR-0006](docs/adr/0006-single-instance.md) for rationale and limits.
+
+## Release packaging spike
+
+`packaging/windows/package-release.ps1` builds (unless `-SkipBuild`), stages
+`ghd-desktop.exe`, `LICENSE`, and the rendered `packaging/windows/README.txt`,
+then writes a deterministic portable zip plus `.sha256` sidecar and runs
+`verify-release.ps1` (checksum, archive paths, PE machine, LICENSE, README
+placeholder, temporary extraction). On Windows this was exercised against
+`cargo build --release --locked -p ghd-desktop`; see
+[ADR-0004](docs/adr/0004-release-packaging.md) for the measured results and the
+remaining gaps. It is an **unsigned portable preview**, not a release.
+
+`packaging/macos/bundle.sh` lays out an unsigned `Desktop Rust.app` skeleton and
+`sign-and-notarize.sh` is an unvalidated Developer ID/notarytool/stapler draft;
+neither has been run on macOS, and no universal binary, signing, notarization,
+installer, or updater exists. `.github/workflows/release.yml` is manual-only
+(`workflow_dispatch`): the Windows job packages and uploads the zip, and the
+macOS job is opt-in and explicitly unverified. Neither creates a GitHub
+Release. `packaging/icons/` holds generated ICO/ICNS/PNG files; only the ICNS
+is attached to the macOS skeleton, and the ICO is not embedded in the Windows
+exe.
 
 ## Contracts
 

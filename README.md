@@ -48,6 +48,9 @@ command-line path. The welcome page can back up the registry to a SQLite file
 and restore a snapshot after explicit confirmation. The status bar offers
 English, 简体中文, 日本語, and 한국어 language buttons; the chosen UI language is
 saved in the registry and restored at startup.
+Only one instance runs per user profile: launching again raises the existing
+window, and a repository path on the second command line is forwarded to the
+running instance and opened there.
 
 There is **no WebView, Tauri, Electron, browser runtime, Node.js/npm toolchain,
 or TypeScript UI** in the desktop delivery path. The desktop binary, the view,
@@ -63,6 +66,7 @@ See [implementation progress](docs/implementation-progress.md) for completed ite
 and known gaps. Current decisions and design material:
 
 - [Architecture decision: GPUI native desktop](docs/adr/0002-gpui-native-desktop.md)
+- [Architecture decision: single-instance coordination](docs/adr/0006-single-instance.md)
 - [Rust migration plan](docs/rust-migration-plan.md) — historical analysis; its Tauri/WebView UI parts are superseded by ADR-0002
 - [Business layer in Rust](docs/rust-business-layer.md)
 - [Electron capabilities → desktop shell map](docs/electron-to-rust-shell-map.md) — Tauri-era checklist kept for planning reference
@@ -100,6 +104,21 @@ Build the executable without bundling:
 ```powershell
 cargo build -p ghd-desktop
 ```
+
+### Release packaging (spike)
+
+[ADR-0004](docs/adr/0004-release-packaging.md) and
+[packaging/README.md](packaging/README.md) describe a manual packaging spike.
+On Windows, `packaging\windows\package-release.ps1` builds `ghd-desktop` in
+release mode, stages the executable with `LICENSE` and an end-user README, and
+writes a deterministic portable zip plus a SHA-256 sidecar under
+`packaging\.artifacts\windows\` (ignored by git). The output is an unsigned
+preview: the executable still uses a console subsystem and has no embedded
+icon/version resources; the macOS `.app` skeleton and signing/notarization
+scripts are unvalidated; no installer, code signing, or automatic updater is
+implemented. `.github/workflows/release.yml` is manual-only and uploads
+artifacts without creating a GitHub Release; the existing `rust.yml` checks
+are unchanged.
 
 ## User guide
 

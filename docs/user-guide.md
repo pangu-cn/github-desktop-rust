@@ -66,6 +66,26 @@ registry unchanged. Restore accepts current-schema snapshots only. Invalid,
 missing-table, or newer-schema files are rejected without changing the live
 registry.
 
+## Single instance
+
+Only one Desktop Rust process runs for a user's app-data directory. Starting
+the app again while it is already open does not create a second window: the
+second process sends a small local message to the running instance, exits, and
+never opens the registry database or runs Git itself. With no command-line
+argument, the existing window is brought forward and the current repository,
+path, status, and error stay unchanged. With a repository path, the running
+instance fills its path field with that path (relative paths are resolved
+against the second launch's current directory) and opens it through the normal
+Open flow, including the rebase-todo and unsaved-conflict-draft guards,
+registry updates, and error banners. If a repository operation is still
+running, the forwarded path is refused with a visible `repository_busy` error
+that names the path and the current repository and path stay unchanged; the
+request is not queued. After the app exits or crashes, the next launch detects
+the stale instance endpoint and starts normally. The lock lives next to the
+registry as `single-instance.lock` in the app-data directory and uses only a
+loopback connection; it is per-user-profile, not a cross-user or remote
+service.
+
 ## Language
 
 The right side of the status bar offers **English**, **简体中文**, **日本語**, and

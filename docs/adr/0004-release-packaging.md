@@ -29,6 +29,11 @@
 The following was verified in this worktree at `d0a23e7` unless noted as a
 post-change measurement.
 
+Integration note: after this spike branched, `main` gained single-instance
+coordination ([ADR-0006](0006-single-instance.md)) and this spike was merged on
+top of `d0a23e7`. The packaging scripts were not re-run against the merged
+tree; section 1 describes the base commit as stated.
+
 - The single desktop target is the GPUI 0.3 application `ghd-desktop` in
   `apps/desktop`. The root workspace lists it in `members`, but **not** in
   `default-members`. A bare `cargo build --release` at the root therefore does
@@ -62,7 +67,9 @@ post-change measurement.
   (`UnsupportedSchema`; see `crates/infra/src/registry.rs`, especially the
   schema notes and error definition). A naive rollback after a future schema
   bump could therefore leave the older app unable to open its own data.
-- At this base there is no single-instance guard, native menu, installer,
+- At this base there was no single-instance guard (single-instance coordination
+  landed on main after this worktree branched; see
+  [ADR-0006](0006-single-instance.md)), nor a native menu, installer,
   uninstaller, signing/notarization setup, update check, or update transport.
   Packaging must not assume any of these exist.
 - `.github/workflows/rust.yml` runs format, clippy, workspace tests, and a debug
