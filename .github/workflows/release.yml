@@ -1,0 +1,148 @@
+name: Release package (manual spike)
+
+# Manual-only packaging spike. This workflow does not publish a GitHub Release
+# and does not change the required checks in rust.yml.
+#
+# The Windows job is the validated path. The optional macOS job is an explicit
+# draft: it builds an UNSIGNED, host-architecture .app skeleton and has NOT been
+# run on macOS by the author of this spike. It is opt-in via build_macos.
+on:
+  workflow_dispatch:
+    inputs:
+      expected_version:
+        description: Optional version assertion; must match Cargo.toml
+        required: false
+        default: ''
+        type: string
+      build_macos:
+        description: Also build the unverified unsigned macOS .app skeleton
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-portable:
+    name: Windows x64 portable zip
+    runs-on: windows-latest
+    steps:
+      # Keep checkout aligned with rust.yml: this repository uses SHA-256
+      # object IDs, which actions/checkout before v6.0.3 cannot fetch.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Build, stage, zip, and verify
+        shell: powershell
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $params = @{
+            OutputDirectory = Join-Path $env:RUNNER_TEMP 'release-out'
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_VERSION)) {
+            $params.Version = $env:EXPECTED_VERSION
+          }
+          & (Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/package-release.ps1') @params
+
+      - name: Verify checksum and extracted archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'release-out'
+          $zip = @(Get-ChildItem -LiteralPath $out -Filter '*.zip' -File)
+          if ($zip.Count -ne 1) { throw "Expected one release zip in $out, found $($zip.Count)." }
+          & (Join-Path $env:GITHUB_WORKSPACE 'packaging/windows/verify-release.ps1') `
+            -ZipPath $zip[0].FullName `
+            -ChecksumFile ($zip[0].FullName + '.sha256')
+
+      - name: Upload Windows portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rust-windows-x64
+          path: |
+            ${{ runner.temp }}/release-out/*.zip
+            ${{ runner.temp }}/release-out/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  macos-unsigned-skeleton:
+    name: macOS unsigned .app skeleton (unverified)
+    if: ${{ inputs.build_macos }}
+    runs-on: macos-latest
+    steps:
+      # DRAFT / UNVERIFIED: this job has not been run on a macOS runner. It
+      # wraps the host-architecture binary only, with no signing, hardened
+      # runtime, notarization, Gatekeeper check, or universal lipo build.
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Build release executable (draft)
+        run: cargo build --release --locked -p ghd-desktop
+
+      - name: Assemble unsigned bundle (draft)
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          set -euo pipefail
+          args=(--binary target/release/ghd-desktop --output dist/macos)
+          if [ -n "${EXPECTED_VERSION:-}" ]; then
+            args+=(--version "$EXPECTED_VERSION")
+          fi
+          packaging/macos/bundle.sh "${args[@]}"
+
+      - name: Zip the unsigned app (draft)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^[[:space:]]*version[[:space:]]*=/ {
+              if (match($0, /"[^"]+"/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                exit
+              }
+            }
+          ' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::could not read the workspace version"
+            exit 1
+          fi
+          ditto -c -k --keepParent "dist/macos/Desktop Rust.app" \
+            "dist/Desktop-Rust-${version}-macos-host-arch-unsigned.zip"
+
+      - name: Upload unsigned macOS skeleton
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-rust-macos-unsigned-skeleton
+          path: dist/Desktop-Rust-*-macos-host-arch-unsigned.zip
+          if-no-files-found: error
+          retention-days: 7
