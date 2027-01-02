@@ -45,7 +45,9 @@ local SQLite repository registry, lists recently
 opened repositories on the welcome page with alias editing, missing-folder
 handling and removal, and reopens the last repository when it starts without a
 command-line path. The welcome page can back up the registry to a SQLite file
-and restore a snapshot after explicit confirmation.
+and restore a snapshot after explicit confirmation. The status bar offers
+English, 简体中文, 日本語, and 한국어 language buttons; the chosen UI language is
+saved in the registry and restored at startup.
 
 There is **no WebView, Tauri, Electron, browser runtime, Node.js/npm toolchain,
 or TypeScript UI** in the desktop delivery path. The desktop binary, the view,

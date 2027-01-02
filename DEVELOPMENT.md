@@ -285,6 +285,14 @@ or desktop automation. Covered flows:
   state, and that Tab/Enter reaches and chooses the menu rows. While the folder
   chooser is pending, verify the trigger is disabled. With no saved
   repositories, verify the menu shows its empty-state text and still closes
+- Use the status-bar language buttons to switch between English, 简体中文,
+  日本語, and 한국어. Verify headings, buttons, empty states, shared labels and
+  dynamic accessible names (recent repository buttons, branch/commit counts,
+  file/diff labels) update immediately, the active language reports selected,
+  and `ui.locale` is written to the registry. Restart and verify the language is
+  restored; set an unsupported `ui.locale` value and verify English is used.
+  Verify the long operation/help text that is still outside the catalog remains
+  readable English rather than blank.
 
 The SQLite registry tests cover transactional migrations and rollback, reopen
 persistence, repository CRUD/duplicate path handling/alias/recent ordering,
@@ -303,6 +311,14 @@ cancellation, and the top-bar REPOSITORY switcher (recent ordering, opening a
 selection, Escape and backdrop close without changes, and keyboard Tab/Enter
 selection). A recent-repository list, alias editing, and registry
 backup/restore are available on the welcome page.
+
+The desktop i18n unit tests assert that every locale catalog has exactly the
+English key set, non-empty values, and the same `{name}` placeholders per key;
+they also cover locale tag parsing and interpolation. GPUI tests switch across
+English, zh-CN, ja and ko, check the registry preference is written immediately,
+restore a saved locale at startup, and fall back to English for an unsupported
+preference. English catalog values mirror the pre-i18n literals, so the default
+UI and existing English assertions stay unchanged.
 
 CI runs the same `cargo test --workspace` command on Windows and macOS. The
 repository uses SHA-256 object IDs, so the workflow uses
@@ -334,7 +350,7 @@ composition and screen-reader playback remain manual follow-ups.
 - `crates/application` — `RepositoryService`, `RepositoryCoordinator`, write preconditions/optimistic revision validation, and the `GitEngine` port
 - `crates/contracts` — serializable view models and `CommandError` boundary types
 - `crates/infra` — system Git CLI adapter, parsers, real-repository integration tests, and the SQLite repository-registry/preferences persistence layer wired into desktop startup/open flows
-- `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, and app-wide keyboard/accessibility activation
+- `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, app-wide keyboard/accessibility activation, and runtime i18n (`src/i18n.rs` plus `locales/*.json`)
 - `docs` — architecture decisions, migration plan, roadmap, parity matrix, and implementation progress
 
 The GPUI event handlers validate local input, run Git use cases on a Tokio
@@ -342,6 +358,33 @@ worker runtime, and update only the UI thread through GPUI entity updates.
 `RepositoryView.revision` remains the optimistic concurrency token. A failed
 write is never retried: the UI reads the real repository state from Git, shows
 the error, and leaves the next action to the user.
+
+## Localization
+
+The UI uses `apps/desktop/src/i18n.rs` with one flat JSON catalog per locale in
+`apps/desktop/locales/` (`en.json`, `zh-CN.json`, `ja.json`, `ko.json`). Use
+`t("semantic.key")` for static messages and `tf("key", &[("name", value)])` for
+`{name}` placeholders. `t_for`/`tf_for` take an explicit `Locale` for tests.
+A message missing from the active locale falls back to English; a key missing
+from English renders the key. Do not concatenate translated fragments: give the
+whole sentence a key and pass the values as placeholders.
+
+To add a message, add the key to every catalog with identical placeholder
+names; the `i18n::tests` suite fails on a missing/extra key, an empty value, or
+a placeholder mismatch. To add a language, add a `Locale` variant (tag and
+native name), a loader arm in `catalog()`, and `locales/<tag>.json`. The
+language buttons are generated from `Locale::ALL`.
+
+The persisted preference is `ui.locale` in the SQLite registry. Startup prefers
+that value and otherwise parses `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE`;
+unsupported values (including Traditional Chinese platform locales, which are
+not yet offered) fall back to English. The current slice translates the top
+bar, repository switcher, welcome/recent/registry-backup surfaces, branch
+sidebar, Changes/History headings, diff and commit panel chrome, and shared
+button labels; long operation explanations, action banners, Git error/status
+messages, and some dialog copy remain English. See
+[ADR-0003](docs/adr/0003-runtime-i18n.md) and the known-boundary entry in
+[implementation progress](docs/implementation-progress.md).
 
 ## Contracts
 

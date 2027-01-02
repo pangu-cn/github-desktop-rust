@@ -12,9 +12,11 @@
 
 > 仓库切换（2027-01-02）：顶栏 `REPOSITORY` 文字改为下拉按钮（`repository-switcher-trigger`，Button role/label `Choose repository`，`aria_expanded`）；点击或 Enter/Space 展开 `repository-switcher-menu`，按最近活跃顺序列出已保存仓库（别名优先标题 + 完整路径；缺失目录显示 `Folder not found`），选择行或 Enter 复用 `open_recent_repository` 打开并关闭菜单。菜单打开时会重新读取 registry；Escape 或点击全窗口透明 backdrop 关闭菜单且不改当前仓库/路径；trigger 在 working 或原生文件夹选择器打开时禁用。动态菜单项使用显式 tab index（trigger -2、行 -1）以抵消 deferred 菜单在绘制末尾插入 tab map 的排序问题。
 
+> 多语言（2027-01-02）：新增 `apps/desktop/src/i18n.rs` 与 `apps/desktop/locales/{en,zh-CN,ja,ko}.json`（140 个语义键）；`t`/`tf`/`t_for`/`tf_for` 提供当前/显式 locale 查询、`{name}` 插值、缺键回退英文并最终回退 key；`Locale::{En,ZhCn,Ja,Ko}` 由 `ui.locale` 偏好或 `LC_ALL/LC_MESSAGES/LANG/LANGUAGE` 选择，不支持的偏好/繁中平台 locale 回退英文。状态栏右侧新增四个语言按钮（原生名称、Button role、aria-selected、Tab/Enter/Space），切换立即重绘、写入 `ui.locale` 并显示本地化状态消息；写入失败保留会话语言并显示 `registry_unavailable`。默认英文词条与旧字面量一致，现有测试不变。详见 [ADR-0003](./adr/0003-runtime-i18n.md)。
+
 ## 已完成
 
-- [GPUI 原生桌面 ADR](./adr/0002-gpui-native-desktop.md)；[ADR-0001](./adr/0001-tauri-only-rust-business.md) 的 Tauri/WebView/React 部分已标记 Superseded
+- [GPUI 原生桌面 ADR](./adr/0002-gpui-native-desktop.md)；[ADR-0001](./adr/0001-tauri-only-rust-business.md) 的 Tauri/WebView/React 部分已标记 Superseded；[ADR-0003](./adr/0003-runtime-i18n.md) 记录运行时 i18n 决定
 - Cargo workspace：`ghd-domain`、`ghd-application`、`ghd-contracts`、`ghd-infra`、`ghd-desktop`
 - `apps/desktop` 已改为单一 Rust 二进制 + `gpui 0.3` / `gpui_platform 0.3`：
   - 仓库路径输入、Open/Refresh、自动打开命令行传入的仓库路径
@@ -44,6 +46,7 @@
 - SQLite 持久化层：`ghd_infra::registry::Registry` 支持 `Registry::open`/`open_in_memory`、事务化 `PRAGMA user_version` 迁移、仓库添加/查询/别名/最近打开排序/删除、偏好读写与原子批量写、在线备份与当前 schema 快照恢复（校验版本/表结构后经 SQLite backup 覆盖当前连接）；保留原始 Unicode 路径拼写，已存在路径的比较键先经 `fs::canonicalize` 取真实位置（Windows 8.3 短名、符号链接、macOS `/var` 别名等别名写法共享一条记录），不存在的路径退回词法比较，Windows 再按小写与分隔符规范化；拒绝相对/非 Unicode 路径。凭据、token 和私钥不在 schema/API 内；未改变 RepositoryService 的 expected_revision 语义
 - SQLite registry 已接入桌面（2027-01-01）：启动在应用数据目录打开/迁移 `registry.sqlite3`；显式命令行路径优先，否则从 `ui.last_repository` 找到仍存在的最近仓库并自动打开（偏好缺失/无效回退最活跃记录，路径不存在则退回当前目录且不自动打开）。成功打开后 `add_or_get_repository`→`touch_repository`→写入 `ui.last_repository`；DB 打开/写入失败不阻断仓库打开，显示 `registry_unavailable` 与恢复提示。默认位置：Windows `%LOCALAPPDATA%\Desktop Rust\registry.sqlite3`；macOS `~/Library/Application Support/Desktop Rust/registry.sqlite3`；其他平台 `$XDG_DATA_HOME` 或 `~/.local/share`。不改变 RepositoryService.`expected_revision`。欢迎页显示最近仓库列表（别名优先、否则文件夹名，附完整路径）：可打开有效仓库、显示缺失目录并允许移除；移除当前 `ui.last_repository` 指向的记录时清理偏好。打开或移除后焦点交给仍存在的下一行 Open 或常驻顶栏 Open。每行 Rename 打开内联单行别名编辑器（`Repository alias`），预填当前别名，Enter 或 Save alias 保存、Cancel alias 丢弃；保存时 trim，空值写成 None 并回退文件夹名，保存/取消后焦点回到该行 Rename。欢迎页 REGISTRY BACKUPS 提供 Back up registry… 原生保存对话框，调用 backup_to 写出快照；Restore backup… 选择文件后先显示带路径的确认，Confirm 调用 restore_from 并刷新最近仓库，Cancel 保持当前注册表不变，确认/取消后焦点回 Restore registry backup。恢复只接受当前 schema 快照；校验失败（未来版本、损坏或缺表）在修改 live 连接前拒绝
 - 顶栏仓库切换（2027-01-02）：`render_top_bar` 把 `REPOSITORY` 改为下拉按钮并新增 `repository_switcher_open` 状态；`render_repository_switcher_menu` 用 deferred 下拉层（优先级 10）列出 `recent_repositories`，菜单打开时刷新 registry，空列表显示 `No previously opened repositories yet.`；`open_recent_repository` 复用既有打开流程并把关闭菜单、touch/最近排序留给现有逻辑。`CloseRepositorySwitcher` 只在 `RepositorySwitcher` key context 绑定 Escape；全窗口 backdrop（deferred 优先级 5，`occlude`）在菜单打开期间拦截鼠标点击并关闭菜单。新按钮与菜单项均有稳定 FocusHandle、Button role/label、aria-description 与显式 tab index
+- 运行时 i18n（2027-01-02）：增加 `i18n.rs` 词条加载器、线程本地 locale、`{name}` 插值与英文回退；将顶栏、仓库切换下拉、欢迎页/最近仓库/registry 备份、分支侧栏、Changes/History 标题、diff/commit 面板及共享按钮的静态文案（108 个英文值、173 处）接入 `t()`，并对动态标签（仓库切换项、最近仓库 Open/Remove/Rename、计数、选择按钮、Diff 标签等）接入 `tf()`；状态栏四语言按钮 + `ui.locale` 持久化。新增 3 个 i18n 单元测试与 3 个 GPUI 语言测试。长操作说明、action banner、Git 错误/状态、部分对话框仍为英文
 - GPUI 交互测试：使用 `test-support`、`VisualTestContext` 与真实临时 Git 仓库在无窗口测试环境驱动实际 GPUI 元素（点击、键盘、剪贴板）；关键控件带 debug selector
 - 领域模型与 camelCase serde 契约（纯 Rust，供应用边界和测试使用）
 - 只读：仓库发现、status、本地/远程 refs、历史、staged/unstaged 单文件 diff
@@ -77,8 +80,8 @@
 
 - `cargo fmt --all -- --check`：通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过
-- `cargo test --workspace`：**232 个测试通过**（Windows 本地；桌面 crate 93 个，其中 70 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 31 个、真实仓库集成 75 个、SQLite 集成 18 个、doc test 1 个；macOS/Linux 另有 1 个 `#[cfg(unix)]` symlink 单元测试，共 230 个）
-- 2027-01-01 轮新增 63 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 17 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个、别名编辑 1 个、原生文件夹选择 1 个、备份/恢复 UI 1 个；2027-01-02 新增 5 个（Windows 本地）：canonical path 单元 1 个、SQLite 集成 1 个、顶栏仓库切换 GPUI 3 个；macOS/Linux 另有 1 个 Unix symlink 单元测试
+- `cargo test --workspace`：**238 个测试通过**（Windows 本地；桌面 crate 99 个，其中 73 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 31 个、真实仓库集成 75 个、SQLite 集成 18 个、doc test 1 个；macOS/Linux 另有 1 个 `#[cfg(unix)]` symlink 单元测试，共 239 个）
+- 2027-01-01 轮新增 63 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 17 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个、别名编辑 1 个、原生文件夹选择 1 个、备份/恢复 UI 1 个；2027-01-02 新增 11 个（Windows 本地）：canonical path 单元 1 个、SQLite 集成 1 个、顶栏仓库切换 GPUI 3 个、i18n 单元 3 个、语言切换/持久化 GPUI 3 个；macOS/Linux 另有 1 个 Unix symlink 单元测试
 - CI 状态（2027-01-02，已通过）：fd0628c 的 Rust workspace [run 53157302892](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53157302892) 的失败已定位并修复：Windows `Test workspace` 的两个 GPUI 用例比较了 8.3 短路径与 Git 长路径，macOS `Lint` 将仅 Windows 使用的 `CREATE_NO_WINDOW` 判为 dead_code；随后 macOS `Test workspace` 的 3 个 GPUI rebase 用例因测试脚本 `sed -i`（GNU 语法）在 BSD sed 上失败，desktop 3 处与 infra 4 处测试脚本已改用 `awk` + 临时文件替换。修复后 **run #7（`22c5009`）Windows 与 macOS 均 success**，checkout、Format、Lint、Test workspace、Build native desktop app 每一步都通过
   - 含真实仓库的 stage/commit/amend
   - 真实仓库单 hunk 暂存：两个分隔 hunk 的文件中先 `stage_hunk(0)` → index 只含第一处改动、工作树仍含两处（`MM`）；旧 fingerprint 被 `invalid_input` 拒绝且 index 不变；重新读取后 stage 剩余 hunk → 两项都 staged 且 unstaged diff 为空；读取 staged diff 后 `unstage_hunk(0)` → 只剩第二处 staged（`MM`）；再 unstage 剩余 hunk → 回到纯 unstaged、工作树始终不变；每一步核对 index/worktree/diff/status
@@ -200,6 +203,7 @@
 - 提交身份沿用 Git 配置，尚未接入账号管理的提交身份/co-author 编辑与凭据认证。
 - **SQLite registry 的欢迎页最近仓库列表、别名编辑与备份/恢复已接入：** 启动打开应用数据目录的 registry，成功打开登记/touch 并写 id 偏好；命令行路径优先，否则自动打开仍存在的最近仓库，偏好缺失/无效回退最活跃记录，路径不存在则退回当前目录且不自动打开。欢迎页按最近活跃顺序显示已保存仓库（别名优先、否则文件夹名，附完整路径），有效目录可直接打开；缺失/不可访问目录标为 Folder not found、拒绝打开并保留条目，可显式 Remove；移除当前 `ui.last_repository` 指向的记录会清理偏好，打开/移除后焦点交给仍存在的控件。每行 Rename 打开内联别名编辑器，Enter/Save alias 保存（trim；空值清除并回退文件夹名），Cancel alias 丢弃，保存/取消后焦点回到该行 Rename。欢迎页 REGISTRY BACKUPS 提供 Back up registry…（原生保存对话框，`backup_to` 写快照）与 Restore backup…（选择当前 schema 文件后显示带路径确认；Confirm 调 `restore_from` 覆盖并刷新最近仓库，Cancel 保持现状，焦点回 Restore registry backup）。恢复前校验 schema 版本与必需表/列，未来版本、损坏或缺表文件会被拒绝且不改当前库；当前仅支持当前 schema 快照，不做旧快照迁移或自动轮转。注册表读取/打开/写入失败均显示 `registry_unavailable` 且不阻断直接打开仓库；跨窗口并发与升级演练尚未完成。`expected_revision` 未改，凭据/私钥不入库。
 - **顶栏 REPOSITORY 下拉是最近仓库快速切换：** 只列 registry 中已保存仓库（按最近活跃排序），无搜索、筛选或方向键 roving focus（用 Tab/Shift+Tab 与 Enter）；空列表显示提示。缺失目录项显示 Folder not found，选择后显示既有 unavailable 错误并关闭菜单；菜单打开时重新读取 registry 失败会显示 registry_unavailable。打开菜单期间全窗口 backdrop 拦截鼠标交互（只能先关闭菜单再点其他控件）。选择仓库仍复用 open_recent_repository 的检查与 expected_revision 语义。
+- **i18n 为第一切片，尚未覆盖全部文案：** 已本地化顶栏、仓库切换下拉、欢迎页/最近仓库/registry 备份、分支侧栏、Changes/History 标题、diff/commit 面板及共享按钮等静态 chrome（140 个语义键，含 `{name}` 插值；默认英文值与旧字面量一致），但长操作说明、action banner、Git 错误/状态消息、部分对话框及部分动态帮助/状态文本仍为英文。首选 `ui.locale`，否则读 `LC_ALL`/`LC_MESSAGES`/`LANG`/`LANGUAGE`，再回退英文；不读系统区域设置 API（Windows 默认 profile 首启英文），`zh-TW`/`zh-HK`/`zh-Hant` 不映射到简体而回退英文；尚无复数/日期/数字/排序/从右到左支持。新增语言需同时加 `Locale` 变体、catalog loader 分支和 `locales/<tag>.json`；新增 key 需在所有 catalog 同步（一致性测试会拒绝缺键/空值/占位符不一致）。切换语言时的 `ui.locale` 写失败保留会话语言并显示 `registry_unavailable`
 - 仓库根路径暂按 UTF-8 解析；展示路径为 lossy 字符串，核心 `GitPath` 已保留字节。
 - 未跟踪文件没有 diff 预览；文本冲突文件展示 stage 内容、combined diff 与标记提示，可在 CONFLICT EDITOR 内编辑，并可用现有 ours/theirs stage 执行 Take side；二进制/非 UTF-8 工作树仅可查看 stage 和 combined diff（如可用），不可在应用内编辑。
 - 未实现 submodule 状态细分、ignored 选项、远程同步和 GitHub 产品面。
@@ -211,7 +215,7 @@
 1. ~~**确认 Windows/macOS CI 绿灯。**~~ 已完成（2027-01-02）：run #7（`22c5009`）两平台全部 success，包括 build；门禁关闭，进入第 2 步。
 2. **完成真实桌面验证。** 2027-01-02 已在真实窗口验证原生文件夹选择器、registry 备份保存对话框、恢复文件选择与 Cancel/Confirm、最近仓库打开、Tab/Shift+Tab 焦点、剪贴板粘贴提交、路径框鼠标拖选（详见“当前验证证据”）。仍待人工完成：真实中文 IME 组合输入与实体屏幕阅读器播报；`window.getScreenshot()` 仍返回 `WINDOW_CHANGED`，不能以 GPUI 模拟测试或 UIA 树替代。
 3. **原生壳。** 继续原生菜单与单实例入口（覆盖第二个实例的参数转交和已有窗口唤起），再评估拖放；之后进入打包、签名与更新能力。
-4. **可访问性与操作体验收尾。** 评估 GPUI 0.3 限制下的 disabled 语义呈现、todo 编辑器 label/reset、hooks 失败工作流与并发请求；Discard 的后续保持为回收站及 staged-only/rename 等恢复语义，不扩大自动重试。
+4. **可访问性与操作体验收尾。** 评估 GPUI 0.3 限制下的 disabled 语义呈现、todo 编辑器 label/reset、hooks 失败工作流与并发请求；Discard 的后续保持为回收站及 staged-only/rename 等恢复语义，不扩大自动重试。同时继续扩展 i18n：把长操作说明、action banner、Git 错误/状态、对话框等剩余文案迁入各语言 catalog，并评估系统 locale API、繁中/其他语言与复数规则。
 5. **远程同步与 GitHub 产品面。** 按下一节认证与提交签名边界推进；不要在 CI 和真实桌面验证缺口未解决前扩大写入功能面或承诺发布。
 
 ## 认证与提交签名计划（尚未实施）

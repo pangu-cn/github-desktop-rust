@@ -66,6 +66,25 @@ registry unchanged. Restore accepts current-schema snapshots only. Invalid,
 missing-table, or newer-schema files are rejected without changing the live
 registry.
 
+## Language
+
+The right side of the status bar offers **English**, **简体中文**, **日本語**, and
+**한국어** buttons. The active language has the accent border and is reported as
+selected; select another language with the mouse or with Tab and Enter/Space to
+switch the interface immediately. The choice is stored as the `ui.locale`
+preference in the local SQLite registry and restored at startup. If the saved
+value is unknown or unsupported, the app falls back to English. Before a
+language has been chosen, `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE` are
+consulted for a supported locale; a default Windows profile without those
+variables starts in English.
+
+This first localization slice translates the top bar, the welcome page and
+recent/registry-backup surfaces, the branch sidebar, Changes and History
+headings, the diff and commit panel labels, and shared button labels. Long
+operation explanations, action banners, Git error messages, and some status
+text remain in English for now. Untranslated keys fall back to the English
+catalog, so a missing translation never leaves a blank label.
+
 ## Staging and diff selection
 
 For a modified text file, each hunk header in the **Unstaged** diff offers
@@ -118,7 +137,7 @@ Include the paired change on that boundary or the whole hunk instead.
 
 **Tab** and **Shift+Tab** move focus through every currently rendered
 actionable control in visual order and wrap at the ends. This includes the
-**REPOSITORY** switcher button and its open menu rows, the repository path, Open/Refresh/Browse, branch controls and rows, visible rebase-todo
+**REPOSITORY** switcher button and its open menu rows, the repository path, Open/Refresh/Browse, the status-bar language buttons, branch controls and rows, visible rebase-todo
 controls, file rows and their Stage/Unstage/Discard/Mark resolved actions,
 history rows and Cherry-pick/Revert, diff side selectors, hunk controls, the
 diff area, commit message, Amend, Commit, and visible confirmations. Text
