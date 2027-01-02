@@ -10356,6 +10356,20 @@ mod tests {
         )
     }
 
+    /// Rewrites the first todo line's `pick` action. The script avoids `sed -i` because its
+    /// in-place syntax differs between GNU and BSD (macOS) userlands.
+    fn rewrite_first_todo_action(action: &str) -> String {
+        format!(
+            "awk 'NR == 1 {{ sub(/^pick /, \"{action} \") }} {{ print }}' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""
+        )
+    }
+
+    /// Inserts a standalone `break` after the first todo line, portably for Git Bash and macOS.
+    fn insert_break_after_first_todo() -> String {
+        "awk 'NR == 1 { print; print \"break\"; next } { print }' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""
+            .to_owned()
+    }
+
     fn rebase_empty_ui_fixture() -> GitFixture {
         let repository = GitFixture::new();
         repository.write("file.txt", "base\n");
@@ -14102,7 +14116,7 @@ mod tests {
     async fn rebase_edit_pause_banner_explains_and_hides_skip_via_gpui(cx: &mut TestAppContext) {
         let repository = rebase_stack_ui_fixture();
         let output =
-            start_interactive_rebase_ui(&repository, "sed -i '1s/^pick /edit /' \"$1\"", "true");
+            start_interactive_rebase_ui(&repository, &rewrite_first_todo_action("edit"), "true");
         assert!(
             output.status.success(),
             "interactive edit rebase failed: {}",
@@ -14142,7 +14156,8 @@ mod tests {
     #[gpui::test]
     async fn rebase_break_pause_banner_explains_and_hides_skip_via_gpui(cx: &mut TestAppContext) {
         let repository = rebase_stack_ui_fixture();
-        let output = start_interactive_rebase_ui(&repository, "sed -i '1a break' \"$1\"", "true");
+        let output =
+            start_interactive_rebase_ui(&repository, &insert_break_after_first_todo(), "true");
         assert!(
             output.status.success(),
             "interactive break rebase failed: {}",
@@ -14178,7 +14193,7 @@ mod tests {
     async fn rebase_reword_pause_edits_message_and_continues_via_gpui(cx: &mut TestAppContext) {
         let repository = rebase_stack_ui_fixture();
         let output =
-            start_interactive_rebase_ui(&repository, "sed -i '1s/^pick /reword /' \"$1\"", "false");
+            start_interactive_rebase_ui(&repository, &rewrite_first_todo_action("reword"), "false");
         assert!(
             !output.status.success(),
             "a failing reword editor must leave the rebase paused"

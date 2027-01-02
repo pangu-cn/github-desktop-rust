@@ -302,9 +302,13 @@ long path (`runneradmin`) in two GPUI tests; registry path identity now
 canonicalises existing paths for the comparison key (the stored spelling stays
 verbatim) and the tests compare canonical paths. The macOS `Lint` failure was
 the Windows-only `CREATE_NO_WINDOW` constant being unused, now gated with
-`#[cfg(windows)]`. Local Windows fmt/clippy/test/build pass (229 tests); the
-next pushed run must confirm both platforms, including the build step, before
-CI counts as green. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
+`#[cfg(windows)]`. After that push Windows CI and the macOS Lint step pass; the
+macOS `Test workspace` step then failed in three GPUI rebase tests whose
+temporary `GIT_SEQUENCE_EDITOR` scripts used GNU-only `sed -i` (BSD sed rejects
+it). Those scripts, plus four identical helpers in the infra rebase tests, now
+use POSIX `awk` with a temporary file and rename. Local Windows fmt/clippy/test
+pass (229 tests); the next pushed run must confirm macOS, including the build
+step, before CI counts as green. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
 Cargo mirror has a stale index and cannot resolve it, temporarily fetch from
 crates.io or update the mirror. A visible-desktop (non-headless) manual smoke
 and real IME composition are still separate follow-ups.

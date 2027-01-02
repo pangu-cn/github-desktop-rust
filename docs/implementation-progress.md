@@ -8,7 +8,7 @@
 
 > 本轮增补（2027-01-01）：已完成文本编辑器基础交互（选区、双击/三击、复制/剪切、撤销/重做、鼠标定位、按行 Home/End、Ctrl/Cmd+Home/End、光标自动滚入视口）、全应用可点击控件的 Tab/Enter/Space 与可访问性语义，以及 SQLite 仓库注册表/偏好持久化层（已接入桌面启动、打开仓库流程、欢迎页最近仓库列表及别名编辑），并已接入顶栏原生文件夹选择入口与 registry 备份/恢复界面。
 
-> CI 修复（2027-01-02）：Windows `Test workspace` 的两个 GPUI 用例失败于 Windows 8.3 短路径（`RUNNER~1`）与 Git 返回的长路径（`runneradmin`）写法不同；registry 的路径比较键对已存在路径先取 `fs::canonicalize` 的真实位置（存储与显示仍保留首次拼写），GPUI 断言改为比较规范路径。macOS `Lint` 的 dead_code 来自仅 Windows 使用的 `CREATE_NO_WINDOW`，已改为 `#[cfg(windows)]`。本地 Windows 验证已通过；下一次推送后的两平台 CI 结果待确认。
+> CI 修复（2027-01-02）：Windows `Test workspace` 的两个 GPUI 用例失败于 Windows 8.3 短路径（`RUNNER~1`）与 Git 返回的长路径（`runneradmin`）写法不同；registry 的路径比较键对已存在路径先取 `fs::canonicalize` 的真实位置（存储与显示仍保留首次拼写），GPUI 断言改为比较规范路径。macOS `Lint` 的 dead_code 来自仅 Windows 使用的 `CREATE_NO_WINDOW`，已改为 `#[cfg(windows)]`。该轮推送后 Windows CI 已绿、macOS `Lint` 已过；macOS `Test workspace` 随后暴露 3 个 GPUI rebase 用例的临时 `GIT_SEQUENCE_EDITOR` 脚本使用 GNU 专有的 `sed -i`，在 BSD sed 上报 `invalid command code v`（edit/break 启动失败，reword 未进入暂停）。测试脚本已改用 POSIX `awk` 写入临时文件再替换；infra 中 4 个同样写法的 rebase 集成测试一并修正（它们此前未在 macOS 运行到）。本地 Windows 验证已通过；macOS 完整结果待下一次推送确认。
 
 ## 已完成
 
@@ -76,7 +76,7 @@
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过
 - `cargo test --workspace`：**229 个测试通过**（Windows 本地；桌面 crate 90 个，其中 67 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 31 个、真实仓库集成 75 个、SQLite 集成 18 个、doc test 1 个；macOS/Linux 另有 1 个 `#[cfg(unix)]` symlink 单元测试，共 230 个）
 - 2027-01-01 轮新增 63 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 17 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个、别名编辑 1 个、原生文件夹选择 1 个、备份/恢复 UI 1 个；2027-01-02 新增 2 个（Windows 本地）：canonical path 单元 1 个、SQLite 集成 1 个；macOS/Linux 另有 1 个 Unix symlink 单元测试
-- CI 状态（2027-01-02）：fd0628c 的 Rust workspace [run 53157302892](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53157302892) 失败已定位：Windows `Test workspace` 的两个 GPUI 用例比较了 8.3 短路径与 Git 长路径，macOS `Lint` 将仅 Windows 使用的 `CREATE_NO_WINDOW` 判为 dead_code。修复已在本地通过 fmt/clippy/test/build（Windows，229 个测试）；下一次推送后的 Windows/macOS 完整结果待确认，确认前不宣称 CI 通过
+- CI 状态（2027-01-02）：fd0628c 的 Rust workspace [run 53157302892](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53157302892) 的失败已定位并修复：Windows `Test workspace` 的两个 GPUI 用例比较了 8.3 短路径与 Git 长路径，macOS `Lint` 将仅 Windows 使用的 `CREATE_NO_WINDOW` 判为 dead_code。该修复推送后 Windows CI 已绿、macOS `Lint` 已过；macOS `Test workspace` 的 3 个 GPUI rebase 用例因测试脚本 `sed -i`（GNU 语法）在 BSD sed 上失败，desktop 3 处与 infra 4 处测试脚本已改用 `awk` + 临时文件替换。本地 fmt/clippy/test（Windows，229 个测试）已通过；macOS 完整结果待下一次推送确认，确认前不宣称 CI 通过
   - 含真实仓库的 stage/commit/amend
   - 真实仓库单 hunk 暂存：两个分隔 hunk 的文件中先 `stage_hunk(0)` → index 只含第一处改动、工作树仍含两处（`MM`）；旧 fingerprint 被 `invalid_input` 拒绝且 index 不变；重新读取后 stage 剩余 hunk → 两项都 staged 且 unstaged diff 为空；读取 staged diff 后 `unstage_hunk(0)` → 只剩第二处 staged（`MM`）；再 unstage 剩余 hunk → 回到纯 unstaged、工作树始终不变；每一步核对 index/worktree/diff/status
   - 真实仓库多 hunk 批量：30 行文件改第 2/15/28 行形成 3 个 hunk；`stage_hunks(&[0, 99])` 因混合有效/越界索引被 `invalid_input` 拒绝且 index 不写；`stage_hunks(&[2, 0, 2])` 去重排序后只把第 1、3 个 hunk 写入 index（第 2 个仍在 unstaged，状态 `MM`）；旧 fingerprint 再提交被 `invalid_input` 拒绝；stage 剩余 hunk 后全部 staged，读 staged diff 后 `unstage_hunks(&[2, 0])` 只反向应用第 1、3 个 hunk（只留第 2 个 staged，状态 `MM`）；再 unstage 剩余 hunk 回到纯 unstaged，全程工作树字节不变；空索引切片批量请求被 `invalid_input` 拒绝且 index 不变
@@ -202,7 +202,7 @@
 
 ## 下一步（按顺序）
 
-1. **确认 Windows/macOS CI 绿灯。** fd0628c 的失败已定位并修复：Windows `Test workspace` 是 8.3 短路径与 Git 长路径比较失败（registry 对已存在路径按 canonical 位置比较、GPUI 测试按 canonical 比较），macOS `Lint` 的仅 Windows 常量已加 `#[cfg(windows)]`。本地 fmt/clippy/test/build 已通过（Windows，229 个测试）；推送后以两平台完整流水线（含 build）全部通过为准，此门禁未绿前不扩大功能面。
+1. **确认 Windows/macOS CI 绿灯。** Windows 已绿；macOS `Lint` 已过，`Test workspace` 的 3 个 GPUI rebase 用例因测试脚本的 `sed -i`（GNU 专有）在 BSD sed 失败，已改用 `awk` + 临时文件替换（infra 4 个同类测试一并修正）。本地 fmt/clippy/test 已通过（Windows，229 个测试）；推送后以 macOS 完整流水线（含 build）通过为准，此门禁未绿前不扩大功能面。
 2. **完成真实桌面验证。** 保留 2027-01-01 的 UIA 只读结果；人工验证真实中文 IME、实体屏幕阅读器、剪贴板与鼠标拖选，以及原生文件夹选择器、registry 备份/恢复保存/选择对话框和恢复确认。`window.getScreenshot()` 仍返回 `WINDOW_CHANGED`，不能以 GPUI 模拟测试或 UIA 树替代。
 3. **原生壳。** 继续原生菜单与单实例入口（覆盖第二个实例的参数转交和已有窗口唤起），再评估拖放；之后进入打包、签名与更新能力。
 4. **可访问性与操作体验收尾。** 评估 GPUI 0.3 限制下的 disabled 语义呈现、todo 编辑器 label/reset、hooks 失败工作流与并发请求；Discard 的后续保持为回收站及 staged-only/rename 等恢复语义，不扩大自动重试。

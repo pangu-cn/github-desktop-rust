@@ -87,6 +87,20 @@ fn write_rebase_sequence_editor(repo: &std::path::Path, shell_line: &str) -> Str
     format!("sh \"{}\"", path.to_string_lossy().replace('\\', "/"))
 }
 
+/// Rewrites the first todo line's `pick` action. The script avoids `sed -i` because its
+/// in-place syntax differs between GNU and BSD (macOS) userlands.
+fn rewrite_first_todo_action(action: &str) -> String {
+    format!(
+        "awk 'NR == 1 {{ sub(/^pick /, \"{action} \") }} {{ print }}' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""
+    )
+}
+
+/// Inserts a standalone `break` after the first todo line, portably for Git Bash and macOS.
+fn insert_break_after_first_todo() -> String {
+    "awk 'NR == 1 { print; print \"break\"; next } { print }' \"$1\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\""
+        .to_owned()
+}
+
 fn rebase_stack_fixture() -> tempfile::TempDir {
     let directory = tempfile::tempdir().expect("temp directory");
     let repo = directory.path();
@@ -3841,7 +3855,7 @@ async fn interactive_rebase_edit_pause_is_classified_and_continue_finishes() {
     let directory = rebase_stack_fixture();
     let repo = directory.path();
     let original_edit_oid = git_stdout(repo, &["rev-parse", "refs/heads/feature~2"]);
-    let editor = write_rebase_sequence_editor(repo, "sed -i '1s/^pick /edit /' \"$1\"");
+    let editor = write_rebase_sequence_editor(repo, &rewrite_first_todo_action("edit"));
     let output = run_git_with_env(
         repo,
         &["rebase", "-i", "main"],
@@ -3899,7 +3913,7 @@ async fn interactive_rebase_edit_pause_is_classified_and_continue_finishes() {
 async fn interactive_rebase_break_pause_is_classified_and_continue_finishes() {
     let directory = rebase_stack_fixture();
     let repo = directory.path();
-    let editor = write_rebase_sequence_editor(repo, "sed -i '1a break' \"$1\"");
+    let editor = write_rebase_sequence_editor(repo, &insert_break_after_first_todo());
     let output = run_git_with_env(
         repo,
         &["rebase", "-i", "main"],
@@ -3946,7 +3960,7 @@ async fn interactive_rebase_reword_pause_after_editor_failure_is_classified_and_
     let directory = rebase_stack_fixture();
     let repo = directory.path();
     let original_reword_oid = git_stdout(repo, &["rev-parse", "refs/heads/feature~2"]);
-    let editor = write_rebase_sequence_editor(repo, "sed -i '1s/^pick /reword /' \"$1\"");
+    let editor = write_rebase_sequence_editor(repo, &rewrite_first_todo_action("reword"));
     let output = run_git_with_env(
         repo,
         &["rebase", "-i", "main"],
@@ -4295,7 +4309,7 @@ async fn reword_paused_commit_changes_only_the_message_and_preserves_author_and_
     run_git(repo, &["commit", "-q", "-m", "main change"]);
     run_git(repo, &["checkout", "-q", "feature"]);
 
-    let editor = write_rebase_sequence_editor(repo, "sed -i '1s/^pick /reword /' \"$1\"");
+    let editor = write_rebase_sequence_editor(repo, &rewrite_first_todo_action("reword"));
     let output = run_git_with_env(
         repo,
         &["rebase", "-i", "main"],
