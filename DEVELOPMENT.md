@@ -297,8 +297,10 @@ or desktop automation. Covered flows:
   file/diff labels) update immediately, the active language reports selected,
   and `ui.locale` is written to the registry. Restart and verify the language is
   restored; set an unsupported `ui.locale` value and verify English is used.
-  Verify the long operation/help text that is still outside the catalog remains
-  readable English rather than blank.
+  Check that operation banners, confirmation strips, the rebase todo guide and
+  conflict help switch languages, and that remaining English copy outside the
+  catalog (registry/recent-repository errors, staging status text, parts of
+  diff help) stays readable rather than blank.
 - Single-instance check: start the app once, then start a second process with
   no arguments. Verify the second process exits without a second window and the
   first window stays open. Start a second process with a repository path while
@@ -374,10 +376,10 @@ composition and screen-reader playback remain manual follow-ups.
 
 ## Architecture
 
-- `crates/domain` — pure domain models and validation (`RepositoryKey`, `GitPath`, branch, commit, diff, and status models)
-- `crates/application` — `RepositoryService`, `RepositoryCoordinator`, write preconditions/optimistic revision validation, and the `GitEngine` port
-- `crates/contracts` — serializable view models and `CommandError` boundary types
-- `crates/infra` — system Git CLI adapter, parsers, real-repository integration tests, and the SQLite repository-registry/preferences persistence layer wired into desktop startup/open flows
+- `crates/domain` — pure domain models and validation (`RepositoryKey`, `GitPath`, branch, commit, diff, and status models), plus remote operation/outcome/failure models and argument guards
+- `crates/application` — `RepositoryService`, `RepositoryCoordinator`, write preconditions/optimistic revision validation, the `GitEngine` port (including default-method fetch/pull/push), and remote sync use cases
+- `crates/contracts` — serializable view models (including remote sync results) and `CommandError` boundary types
+- `crates/infra` — system Git CLI adapter (including remote commands), parsers, remote error classification/redaction, read-only SSH public-key discovery, real-repository integration tests, and the SQLite repository-registry/preferences persistence layer wired into desktop startup/open flows
 - `apps/desktop` — the GPUI native application: layout, event handling, focus, text editing, app-wide keyboard/accessibility activation, runtime i18n (`src/i18n.rs` plus `locales/*.json`), and single-instance coordination (`src/single_instance.rs`)
 - `docs` — architecture decisions, migration plan, roadmap, parity matrix, and implementation progress
 
@@ -406,11 +408,16 @@ language buttons are generated from `Locale::ALL`.
 The persisted preference is `ui.locale` in the SQLite registry. Startup prefers
 that value and otherwise parses `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE`;
 unsupported values (including Traditional Chinese platform locales, which are
-not yet offered) fall back to English. The current slice translates the top
-bar, repository switcher, welcome/recent/registry-backup surfaces, branch
-sidebar, Changes/History headings, diff and commit panel chrome, and shared
-button labels; long operation explanations, action banners, Git error/status
-messages, and some dialog copy remain English. See
+not yet offered) fall back to English. The catalogs (480 keys per locale) cover
+the top bar, repository switcher, welcome/recent/registry-backup surfaces,
+branch sidebar, Changes/History headings, diff and commit panel chrome, shared
+button labels, operation banners and pause explanations, confirmation strips,
+rebase todo guidance, conflict editing guidance, commit/branch/discard prompts
+and common disabled reasons. Remaining English copy includes
+registry/recent-repository/alias/backup errors and native dialogs, repository
+open/refresh errors, staging/discard status text, some branch/operation start
+status and commit-range help text, and parts of diff keyboard help/accessible
+names; zh-CN/ja/ko translations have not been reviewed by native speakers. See
 [ADR-0003](docs/adr/0003-runtime-i18n.md) and the known-boundary entry in
 [implementation progress](docs/implementation-progress.md).
 
@@ -450,6 +457,22 @@ macOS job is opt-in and explicitly unverified. Neither creates a GitHub
 Release. `packaging/icons/` holds generated ICO/ICNS/PNG files; only the ICNS
 is attached to the macOS skeleton, and the ICO is not embedded in the Windows
 exe.
+
+## Remote Git foundation
+
+`crates/domain/src/remote.rs`, the remote views in `ghd-contracts`, the
+`RepositoryService::{fetch_remote, pull_branch, push_branch}` use cases, and the
+default-method `GitEngine::{fetch, pull, push}` implementation in
+`crates/infra/src/git_cli.rs` form a library-only slice; no desktop UI calls it
+yet. Pull is `--ff-only` only; push never forces or deletes; callers pass
+`(Some(remote), Some(branch))` explicitly or `(None, None)` to use the
+configured upstream. Failures are `AppError::Remote` with the stable
+`remote_*` codes and redacted, bounded messages; the adapter never replays a
+command. `ghd_infra::ssh_keys` only discovers `*.pub` files and private-key
+existence under the SSH directory (it never reads key contents or generates
+keys). See [ADR-0005](docs/adr/0005-ssh-remote-foundation.md) for exact
+verification, argument guards, and the missing real-SSH/HTTPS, keygen,
+progress/cancel, and UI work.
 
 ## Contracts
 

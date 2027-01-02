@@ -500,5 +500,9 @@
   "changes.discard.detail_tracked": "作業ツリーはステージ済みのインデックスから復元されます。ステージ済みの内容は保持されます。この操作は元に戻せません。",
   "changes.discard.cancel_aria": "破棄をキャンセル",
 
-  "diff.mode_aria": "{label}差分"
+  "diff.mode_aria": "{label}差分",
+
+  "instance.busy_message": "2 回目の起動が {path} を開くよう要求しましたが、リポジトリの操作がまだ実行中です。",
+  "instance.busy_recovery": "現在の操作が完了してから、そのリポジトリをもう一度開いてください。",
+  "instance.busy_status": "別の起動は操作の実行中だったため、リポジトリを開けませんでした。"
 }

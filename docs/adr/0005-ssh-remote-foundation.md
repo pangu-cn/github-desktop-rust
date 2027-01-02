@@ -1,6 +1,6 @@
 # ADR-0005：SSH 远端同步基础切片与安全边界
 
-- 状态：Accepted（分支 `feat/ssh-remote-foundation`，待主线整合）
+- 状态：Accepted（2027-01-02 已合入 main）
 - 日期：2027-01-02
 - 范围：`crates/*` 与本文档；不改 `apps/desktop`，不实现 UI、OAuth 或 GitHub App
 
@@ -239,8 +239,6 @@ UI 切片和凭证管理切片在不改业务契约的情况下接入。真实 S
 
 ## 验证记录
 
-## 验证记录
-
 2027-01-02，Windows，Rust 1.100.1，系统 Git 2.45.1.windows.1。最终验证使用本 worktree
 的本地 `CARGO_TARGET_DIR`（`F:\github\dove-home-team\github-desktop-rust-wt-ssh\target`）：
 共享 target 在本切片验证期间被并行 worktree 的全量桌面测试并发重建，出现过旧的
@@ -284,6 +282,8 @@ UI 切片和凭证管理切片在不改业务契约的情况下接入。真实 S
 未运行：`cargo test --workspace`（含 GPUI 桌面测试）与 `cargo build -p ghd-desktop`。
 本切片未改 `apps/desktop`，没有桌面交互/手工 QA 证据。真实 SSH、HTTPS/GitHub 远端、
 keygen、进度/取消均未验证（见第 6 节）。
+
+主线整合：2027-01-02 合入 main（merge commit `642c3d7`）；整合后的全仓 fmt/clippy/test/build 结果见 [implementation-progress](../implementation-progress.md)。
 
 ## 后果
 

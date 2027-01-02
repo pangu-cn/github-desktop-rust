@@ -623,14 +623,10 @@ impl DesktopApp {
             let path = path.to_string_lossy();
             self.error = Some(UiError::local(
                 "repository_busy",
-                format!(
-                    "A second launch asked to open {path}, but a repository operation is still running."
-                ),
-                "Wait for the current operation to finish, then open that repository again.",
+                tf("instance.busy_message", &[("path", path.as_ref())]),
+                t("instance.busy_recovery"),
             ));
-            self.status_message =
-                "Another launch could not open its repository while an operation is running."
-                    .into();
+            self.status_message = t("instance.busy_status").into();
             cx.notify();
             return;
         }
@@ -11349,7 +11345,11 @@ mod tests {
     }
 
     fn assert_idle(app: &Entity<DesktopApp>, cx: &VisualTestContext) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // Many Git-heavy GPUI tests run in parallel in this binary. A real Git
+        // operation can legitimately take longer than 30 seconds under that
+        // load, so keep a generous liveness budget; the correctness assertions
+        // after the wait still fail immediately when they do not hold.
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
             // GPUI tasks awaiting a Tokio JoinHandle are woken on the worker
             // thread. Poll both executors until every real Git subprocess and

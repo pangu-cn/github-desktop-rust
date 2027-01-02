@@ -66,11 +66,19 @@ See [implementation progress](docs/implementation-progress.md) for completed ite
 and known gaps. Current decisions and design material:
 
 - [Architecture decision: GPUI native desktop](docs/adr/0002-gpui-native-desktop.md)
+- [Architecture decision: runtime i18n](docs/adr/0003-runtime-i18n.md)
+- [Architecture decision: release packaging, signing, and updates (proposed)](docs/adr/0004-release-packaging.md)
+- [Architecture decision: SSH/remote sync foundation](docs/adr/0005-ssh-remote-foundation.md)
 - [Architecture decision: single-instance coordination](docs/adr/0006-single-instance.md)
 - [Rust migration plan](docs/rust-migration-plan.md) — historical analysis; its Tauri/WebView UI parts are superseded by ADR-0002
 - [Business layer in Rust](docs/rust-business-layer.md)
 - [Electron capabilities → desktop shell map](docs/electron-to-rust-shell-map.md) — Tauri-era checklist kept for planning reference
 - [Implementation roadmap](docs/implementation-roadmap.md)
+
+The library layer includes a remote Git foundation (fetch, fast-forward-only
+pull, and push) with read-only SSH public-key discovery. It is not wired into
+the desktop UI and has been tested only against local bare repositories; see
+[ADR-0005](docs/adr/0005-ssh-remote-foundation.md).
 
 ## Prerequisites
 

@@ -500,5 +500,9 @@
   "changes.discard.detail_tracked": "The worktree will be restored from the staged index. Staged content is kept. This cannot be undone.",
   "changes.discard.cancel_aria": "Cancel discard",
 
-  "diff.mode_aria": "{label} diff"
+  "diff.mode_aria": "{label} diff",
+
+  "instance.busy_message": "A second launch asked to open {path}, but a repository operation is still running.",
+  "instance.busy_recovery": "Wait for the current operation to finish, then open that repository again.",
+  "instance.busy_status": "Another launch could not open its repository while an operation is running."
 }

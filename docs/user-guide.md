@@ -98,12 +98,17 @@ language has been chosen, `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE` are
 consulted for a supported locale; a default Windows profile without those
 variables starts in English.
 
-This first localization slice translates the top bar, the welcome page and
-recent/registry-backup surfaces, the branch sidebar, Changes and History
-headings, the diff and commit panel labels, and shared button labels. Long
-operation explanations, action banners, Git error messages, and some status
-text remain in English for now. Untranslated keys fall back to the English
-catalog, so a missing translation never leaves a blank label.
+The catalogs translate the top bar, welcome page and recent/registry-backup
+surfaces, branch sidebar, Changes and History headings, diff and commit panel
+labels, shared buttons, operation banners and pause explanations, confirmation
+strips, the interactive rebase todo guide, conflict editing guidance, commit
+panel prompts, branch-delete/discard confirmations, counts, and common disabled
+reasons. Some English copy remains for now: registry/recent-repository/alias
+and backup errors and native dialog prompts, repository open/refresh errors,
+staging/discard selection and status text, some branch and operation start
+status messages, commit-range help text, and parts of the diff keyboard help
+and accessible names. Untranslated keys fall back to the English catalog, so a
+missing translation never leaves a blank label.
 
 ## Staging and diff selection
 
@@ -478,3 +483,11 @@ blocks on conflict-marker content and the marker warning is a heuristic, not a
 validation. The in-app conflict editor saves whole text files only and does not
 stage the result. The combined diff is read-only, and Take ours/theirs only
 copies one existing index stage into the worktree.
+
+Remote fetch, fast-forward-only pull, and push exist only in the library/adapter
+layer and are not exposed in the desktop UI yet. They have been tested only
+against local bare repositories (not a real SSH or HTTPS remote), do not report
+progress or offer explicit cancellation/timeouts, and SSH support currently
+consists only of read-only discovery of public-key files; no key generation,
+ssh-agent handling, or GitHub registration is implemented. See
+[ADR-0005](adr/0005-ssh-remote-foundation.md).

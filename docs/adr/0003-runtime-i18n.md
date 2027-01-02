@@ -40,12 +40,21 @@ i18n must not change the default rendered strings.
 
 ## Scope and known limitations
 
-- This slice localizes the top bar, repository switcher, welcome page,
+- The first slice localized the top bar, repository switcher, welcome page,
   recent/registry-backup surfaces, branch sidebar, Changes/History headings,
   diff and commit panel chrome, shared button labels, and their accessible
   names/descriptions where the message is in the catalog.
-- Long operation explanations, action banners, Git error/status messages, some
-  dialog copy, and some dynamically built status/help text remain English.
+- A follow-up slice on 2027-01-02 added 337 keys (477 per locale) for operation
+  banners and pause explanations, confirmation strips, rebase todo guidance,
+  conflict editing guidance, commit/branch/discard prompts and common disabled
+  reasons; three single-instance busy messages added during the merge bring the
+  catalogs to 480 keys per locale. English values mirror the pre-i18n literals.
+- Registry/recent-repository/alias/backup errors and native dialogs, repository
+  open/refresh errors, staging/discard status text, some branch/operation start
+  status and commit-range help text, and parts of diff keyboard help/accessible
+  names remain English (about 223 unique prose literals, 259 occurrences after
+  the follow-up slice). zh-CN/ja/ko translations have not been reviewed by
+  native speakers.
 - Locale detection reads environment variables only; platform locale APIs are
   not wired yet. Default Windows profiles therefore start in English until a
   language is chosen. Only Simplified Chinese is offered for Chinese locales;

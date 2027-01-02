@@ -500,5 +500,9 @@
   "changes.discard.detail_tracked": "工作区将从已暂存的索引恢复。已暂存内容会保留。此操作无法撤销。",
   "changes.discard.cancel_aria": "取消放弃",
 
-  "diff.mode_aria": "{label}差异"
+  "diff.mode_aria": "{label}差异",
+
+  "instance.busy_message": "第二次启动请求打开 {path}，但仓库操作仍在运行。",
+  "instance.busy_recovery": "等待当前操作完成，然后再次打开该仓库。",
+  "instance.busy_status": "另一个启动实例无法打开其仓库，因为有操作正在运行。"
 }
