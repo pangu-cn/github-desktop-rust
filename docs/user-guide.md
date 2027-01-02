@@ -33,7 +33,10 @@ and touches that repository and saves its registry id in the
 command-line path, it automatically opens the saved repository if the path
 still exists; a command-line path takes precedence. If the registry database
 is unavailable, the repository still opens, but a visible error explains that
-saved repositories are unavailable. When no repository is open, the welcome
+saved repositories are unavailable. Two spellings that resolve to the same
+existing folder (for example a Windows 8.3 short name, a symlink, or a
+different Windows separator or case) reuse one saved entry, displayed with the
+spelling saved first. When no repository is open, the welcome
 page's **Recent repositories** section lists saved repositories in
 most-recently-used order. Each row shows its alias (when set) or folder name
 and full path. **Open** reopens a saved repository. A row whose folder is

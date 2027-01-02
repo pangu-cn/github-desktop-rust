@@ -19,13 +19,14 @@
 //! Repository paths must be absolute and valid Unicode. The original spelling is stored and
 //! returned verbatim (no trimming, no lossy conversion); non-Unicode paths are rejected with
 //! [`RegistryError::PathNotUnicode`] rather than being stored with replacement characters.
-//! Duplicate detection uses a derived comparison key: on Windows path components are compared
-//! case-insensitively (Unicode lowercase) and `/`, `\`, trailing separators, interior `.`
-//! components and verbatim drive prefixes are normalised, so `C:\Work\Repo`, `c:/work/repo/`
-//! and `\\?\C:\Work\Repo` refer to the same registry entry. On other platforms comparison is
-//! case-sensitive with the same separator, `.` and trailing-separator normalisation. The key is
-//! purely lexical: symlinks, `..`, 8.3 short names, hard links and filesystem-specific aliases
-//! are not resolved. The first spelling supplied is stored; it is what the app should open.
+//! Duplicate detection uses a derived comparison key. A path that currently exists is first
+//! resolved to its filesystem canonical location for that key, so alternate spellings of the
+//! same directory — Windows 8.3 short names, `/` vs `\`, trailing separators, interior `.`
+//! components, verbatim drive prefixes, symlinks and macOS `/var` aliases — all map to one
+//! registry entry. A missing path falls back to a lexical key. On Windows remaining components
+//! are compared case-insensitively (Unicode lowercase); on other platforms comparison is
+//! case-sensitive. Canonicalisation applies only to the key: the first spelling supplied is
+//! stored and returned verbatim, and it is what the app should open.
 //!
 //! # Ordering and identifiers
 //!
@@ -886,13 +887,24 @@ fn repository_identity(path: &Path) -> Result<(String, String), RegistryError> {
     Ok((text.to_owned(), key))
 }
 
-/// Normalises a validated path into the key used for duplicate detection.
+/// Returns the key used for repository identity.
+///
+/// Existing paths are canonicalised first so that short names, symlinks, separator styles and
+/// other filesystem aliases resolve to one entry; the stored path text is never rewritten.
+fn comparison_key(path: &Path) -> Result<String, RegistryError> {
+    match fs::canonicalize(path) {
+        Ok(canonical) => lexical_comparison_key(&canonical),
+        Err(_) => lexical_comparison_key(path),
+    }
+}
+
+/// Normalises a validated path lexically into the key used for duplicate detection.
 ///
 /// On Windows components are lowercased (Unicode lowercase) and path prefixes are canonicalised
 /// without disturbing the original spelling stored elsewhere. Elsewhere comparison is
 /// case-sensitive; only lexical differences such as separators and trailing slashes are folded.
 #[cfg(windows)]
-fn comparison_key(path: &Path) -> Result<String, RegistryError> {
+fn lexical_comparison_key(path: &Path) -> Result<String, RegistryError> {
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
         let part = match component {
@@ -932,7 +944,7 @@ fn comparison_key(path: &Path) -> Result<String, RegistryError> {
 
 /// See the Windows variant; on this platform comparison stays case-sensitive.
 #[cfg(not(windows))]
-fn comparison_key(path: &Path) -> Result<String, RegistryError> {
+fn lexical_comparison_key(path: &Path) -> Result<String, RegistryError> {
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
@@ -1164,6 +1176,36 @@ mod tests {
         assert_ne!(
             comparison_key(Path::new("/srv/Repo")).unwrap(),
             comparison_key(Path::new("/srv/repo")).unwrap()
+        );
+    }
+
+    #[test]
+    fn comparison_key_uses_the_filesystem_canonical_spelling_for_existing_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("Repo Alpha");
+        fs::create_dir_all(&repo).expect("create repository directory");
+        let canonical = fs::canonicalize(&repo).expect("canonicalize repository directory");
+
+        assert_eq!(
+            comparison_key(&repo).expect("key for the original spelling"),
+            comparison_key(&canonical).expect("key for the canonical spelling"),
+            "an alias like a Windows 8.3 short name or macOS /var prefix is the same repository"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comparison_key_resolves_a_symlink_to_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).expect("create repository directory");
+        let link = dir.path().join("repo-link");
+        std::os::unix::fs::symlink(&repo, &link).expect("create repository symlink");
+
+        assert_eq!(
+            comparison_key(&repo).expect("key for the real directory"),
+            comparison_key(&link).expect("key for the symlinked directory"),
+            "a symlink to a repository is the same repository"
         );
     }
 }

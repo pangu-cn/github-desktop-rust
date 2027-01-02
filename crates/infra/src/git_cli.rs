@@ -22,6 +22,7 @@ use crate::{
     status_parser::parse_porcelain_v2,
 };
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_STDERR_CHARS: usize = 8_000;
 

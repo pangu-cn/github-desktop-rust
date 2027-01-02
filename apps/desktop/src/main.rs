@@ -10261,6 +10261,17 @@ mod tests {
         repository
     }
 
+    /// Asserts that two spellings name the same directory. Git may report a canonical path
+    /// (for example the long profile name) while the test harness holds an 8.3 short spelling;
+    /// both refer to the same repository even though their raw path text differs on Windows.
+    fn assert_same_canonical_path(actual: &Path, expected: &Path, message: &str) {
+        let actual = fs::canonicalize(actual)
+            .unwrap_or_else(|error| panic!("could not canonicalize {actual:?}: {error}"));
+        let expected = fs::canonicalize(expected)
+            .unwrap_or_else(|error| panic!("could not canonicalize {expected:?}: {error}"));
+        assert_eq!(actual, expected, "{message}");
+    }
+
     fn conflicted_merge_fixture() -> GitFixture {
         let repository = GitFixture::new();
         repository.write("conflict.txt", "base\n");
@@ -17596,10 +17607,11 @@ mod tests {
         });
         assert!(error.is_none(), "recent repository open failed: {error:?}");
         assert!(!working);
-        assert_eq!(
-            Path::new(&view.expect("recent repository should open").root_path),
+        let view = view.expect("recent repository should open");
+        assert_same_canonical_path(
+            Path::new(&view.root_path),
             repository.path(),
-            "the opened view should refer to the saved repository"
+            "the opened view should refer to the saved repository",
         );
         assert_eq!(path_text, path_label);
         assert_focused_label(cx, "Open repository");
@@ -17960,9 +17972,11 @@ mod tests {
         assert!(error.is_none(), "folder selection open failed: {error:?}");
         assert!(!picker_open);
         assert_eq!(path_text, path_label);
-        assert_eq!(
-            Path::new(&view.expect("selected folder should open").root_path),
-            repository.path()
+        let view = view.expect("selected folder should open");
+        assert_same_canonical_path(
+            Path::new(&view.root_path),
+            repository.path(),
+            "the opened view should refer to the selected repository",
         );
         assert_focused_label(cx, "Browse for repository folder");
     }

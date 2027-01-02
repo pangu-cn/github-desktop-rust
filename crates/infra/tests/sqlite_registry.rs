@@ -455,6 +455,27 @@ fn unix_path_comparison_is_case_sensitive_and_folds_trailing_separators() {
 }
 
 #[test]
+fn canonical_spellings_of_an_existing_repository_share_one_registry_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = db_path(&dir);
+    let repo = repo_path(&dir, "Repo Alpha");
+    fs::create_dir_all(&repo).expect("create repository directory");
+    let canonical = fs::canonicalize(&repo).expect("canonicalize repository directory");
+    let mut registry = Registry::open(&path).expect("open registry");
+    let first = registry.add_repository(&repo).expect("add repository");
+
+    let by_canonical = registry
+        .add_or_get_repository(&canonical)
+        .expect("find the repository by its canonical spelling");
+    assert_eq!(by_canonical.id, first.id);
+    assert_eq!(
+        by_canonical.path, repo,
+        "the originally registered spelling is still stored verbatim"
+    );
+    assert_eq!(registry.list_repositories().expect("list").len(), 1);
+}
+
+#[test]
 fn unicode_paths_and_aliases_round_trip_verbatim() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = db_path(&dir);

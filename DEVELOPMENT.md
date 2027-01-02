@@ -296,10 +296,15 @@ backup/restore are available on the welcome page.
 CI runs the same `cargo test --workspace` command on Windows and macOS. The
 repository uses SHA-256 object IDs, so the workflow uses
 `actions/checkout@v7.0.1`; earlier `v4` runs failed in Checkout before tests
-started. On the latest `fd0628c` run, Checkout passes on both runners, but
-Windows fails in `Test workspace` (exit 1) and macOS fails in `Lint` (exit 101),
-so the build steps are skipped. Reproduce and fix those two platform-specific
-failures before treating CI as a release gate. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
+started. On `fd0628c`, Checkout passes on both runners. The Windows
+`Test workspace` failure compared an 8.3 short temp path (`RUNNER~1`) with Git's
+long path (`runneradmin`) in two GPUI tests; registry path identity now
+canonicalises existing paths for the comparison key (the stored spelling stays
+verbatim) and the tests compare canonical paths. The macOS `Lint` failure was
+the Windows-only `CREATE_NO_WINDOW` constant being unused, now gated with
+`#[cfg(windows)]`. Local Windows fmt/clippy/test/build pass (229 tests); the
+next pushed run must confirm both platforms, including the build step, before
+CI counts as green. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
 Cargo mirror has a stale index and cannot resolve it, temporarily fetch from
 crates.io or update the mirror. A visible-desktop (non-headless) manual smoke
 and real IME composition are still separate follow-ups.

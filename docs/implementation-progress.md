@@ -2,11 +2,13 @@
 
 > 对应计划：[实施推进计划](./implementation-roadmap.md)（Tauri 时期的长远景；当前桌面路线见 [ADR-0002](./adr/0002-gpui-native-desktop.md)）
 >
-> 最近更新：2027-01-01
+> 最近更新：2027-01-02
 >
 > 当前阶段：GPUI 原生桌面壳 + 本地写入（文件级、多 hunk 与逐行选择/批量 Stage/Unstage（含 Shift 范围选择、键盘 Up/Down/Shift+Up/Down/Ctrl+A 选择、Tab/Shift+Tab 焦点遍历与基础可访问性、no-final-newline 实时预警）、Commit/Amend/Discard；Branch Create/Switch/Delete；Merge/Rebase/Cherry-pick/Revert 启动、应用内交互式 rebase todo 编辑器（Pick/Reword/Edit/Squash/Fixup/Fixup -c/Drop/Break/Exec + 重排）、Rebase `--empty=drop|keep|stop` 与暂停原因提示、reword/squash/fixup -c 暂停消息编辑、Cherry-pick 连续区间与 `--allow-empty`、Continue / Skip / Quit / Abort；冲突 stage / combined diff 查看、应用内冲突编辑、Take ours/theirs 与标记提示）
 
 > 本轮增补（2027-01-01）：已完成文本编辑器基础交互（选区、双击/三击、复制/剪切、撤销/重做、鼠标定位、按行 Home/End、Ctrl/Cmd+Home/End、光标自动滚入视口）、全应用可点击控件的 Tab/Enter/Space 与可访问性语义，以及 SQLite 仓库注册表/偏好持久化层（已接入桌面启动、打开仓库流程、欢迎页最近仓库列表及别名编辑），并已接入顶栏原生文件夹选择入口与 registry 备份/恢复界面。
+
+> CI 修复（2027-01-02）：Windows `Test workspace` 的两个 GPUI 用例失败于 Windows 8.3 短路径（`RUNNER~1`）与 Git 返回的长路径（`runneradmin`）写法不同；registry 的路径比较键对已存在路径先取 `fs::canonicalize` 的真实位置（存储与显示仍保留首次拼写），GPUI 断言改为比较规范路径。macOS `Lint` 的 dead_code 来自仅 Windows 使用的 `CREATE_NO_WINDOW`，已改为 `#[cfg(windows)]`。本地 Windows 验证已通过；下一次推送后的两平台 CI 结果待确认。
 
 ## 已完成
 
@@ -37,7 +39,7 @@
 - 已删除仅服务 WebView 的 `ts-rs` 依赖、生成测试和 `crates/contracts/bindings`；CI 不再安装 npm 包或运行 Tauri 构建
 - 文本输入采用从 GPUI 0.3 示例适配的 `Editor`：焦点、光标闪烁、插入/删除、双击按 Unicode 词边界选词、三击选整行（含行终止符）、按行 Home/End、Ctrl/Cmd+Home/End 文档首尾、Up/Down 保留首选列、Unicode 字素边界、选区绘制、Shift+方向键/点击范围选择、鼠标点击与拖动定位、复制/剪切/选区感知粘贴、撤销/重做（每编辑器 256 步）、平台 `EntityInputHandler`/IME 桥、IME marked range 在受影响行上以 TextRun 分段下划线显示、多行编辑器随光标行最小滚动以保持可见（冲突编辑器、提交信息、rebase 消息）；路径框与分支名框单行（粘贴换行压成空格），其余多行。外部程序更新内容时清空历史，避免撤销恢复过期文本
 - 工作区键盘与可访问性：49 个非 diff 可点击控件（主操作按钮、文件/分支/历史行及内联确认、toggle/radio/tab 等）接入惰性、稳定的 FocusHandle 与 Tab 顺序；GPUI 对聚焦且带点击监听的元素原生将 Enter/Space 映射到同一 on_click 路径，沿用既有禁用守卫。语义包括 Button/ListItem/Tab/CheckBox/RadioButton、列表容器 label、aria_selected 与 aria_toggled，文本输入与 diff 的既有标签保持。GPUI 0.3 不提供 aria_disabled setter，禁用控件仍可聚焦但激活不生效，并以 aria_description 说明。欢迎页最近仓库每行的 Open/Remove 也接入稳定 FocusHandle、Button role/label 与 Tab/Enter/Space；移除后焦点交给下一行或常驻 Open，打开后交给常驻 Open。另注册窗口级 on_focus_lost：聚焦控件因卸载消失时，有仓库回 Refresh repository，无仓库回 Open repository，避免焦点停在已移除控件或必须重新 Tab；Discard 取消/确认的卸载路径有 GPUI 测试。别名编辑面板也使用共享单行 TextInput Editor、稳定 FocusHandle 与 Tab/Enter，Rename 启动后聚焦 “Repository alias”，Save/Cancel 后回该行 Rename。顶栏 Browse… 是 Refresh 之后的 Tab stop；对话框打开时 Open/Refresh/Browse 禁用并以 aria_description 说明，取消保持原路径，选择文件夹后回填并打开。欢迎页 REGISTRY BACKUPS 的 Back up registry、Restore registry backup 及恢复确认按钮也使用稳定 FocusHandle、Button role/label 与 Tab/Enter；恢复确认/取消后焦点回 Restore registry backup
-- SQLite 持久化层：`ghd_infra::registry::Registry` 支持 `Registry::open`/`open_in_memory`、事务化 `PRAGMA user_version` 迁移、仓库添加/查询/别名/最近打开排序/删除、偏好读写与原子批量写、在线备份与当前 schema 快照恢复（校验版本/表结构后经 SQLite backup 覆盖当前连接）；保留原始 Unicode 路径拼写，Windows 去重不区分大小写与分隔符，拒绝相对/非 Unicode 路径。凭据、token 和私钥不在 schema/API 内；未改变 RepositoryService 的 expected_revision 语义
+- SQLite 持久化层：`ghd_infra::registry::Registry` 支持 `Registry::open`/`open_in_memory`、事务化 `PRAGMA user_version` 迁移、仓库添加/查询/别名/最近打开排序/删除、偏好读写与原子批量写、在线备份与当前 schema 快照恢复（校验版本/表结构后经 SQLite backup 覆盖当前连接）；保留原始 Unicode 路径拼写，已存在路径的比较键先经 `fs::canonicalize` 取真实位置（Windows 8.3 短名、符号链接、macOS `/var` 别名等别名写法共享一条记录），不存在的路径退回词法比较，Windows 再按小写与分隔符规范化；拒绝相对/非 Unicode 路径。凭据、token 和私钥不在 schema/API 内；未改变 RepositoryService 的 expected_revision 语义
 - SQLite registry 已接入桌面（2027-01-01）：启动在应用数据目录打开/迁移 `registry.sqlite3`；显式命令行路径优先，否则从 `ui.last_repository` 找到仍存在的最近仓库并自动打开（偏好缺失/无效回退最活跃记录，路径不存在则退回当前目录且不自动打开）。成功打开后 `add_or_get_repository`→`touch_repository`→写入 `ui.last_repository`；DB 打开/写入失败不阻断仓库打开，显示 `registry_unavailable` 与恢复提示。默认位置：Windows `%LOCALAPPDATA%\Desktop Rust\registry.sqlite3`；macOS `~/Library/Application Support/Desktop Rust/registry.sqlite3`；其他平台 `$XDG_DATA_HOME` 或 `~/.local/share`。不改变 RepositoryService.`expected_revision`。欢迎页显示最近仓库列表（别名优先、否则文件夹名，附完整路径）：可打开有效仓库、显示缺失目录并允许移除；移除当前 `ui.last_repository` 指向的记录时清理偏好。打开或移除后焦点交给仍存在的下一行 Open 或常驻顶栏 Open。每行 Rename 打开内联单行别名编辑器（`Repository alias`），预填当前别名，Enter 或 Save alias 保存、Cancel alias 丢弃；保存时 trim，空值写成 None 并回退文件夹名，保存/取消后焦点回到该行 Rename。欢迎页 REGISTRY BACKUPS 提供 Back up registry… 原生保存对话框，调用 backup_to 写出快照；Restore backup… 选择文件后先显示带路径的确认，Confirm 调用 restore_from 并刷新最近仓库，Cancel 保持当前注册表不变，确认/取消后焦点回 Restore registry backup。恢复只接受当前 schema 快照；校验失败（未来版本、损坏或缺表）在修改 live 连接前拒绝
 - GPUI 交互测试：使用 `test-support`、`VisualTestContext` 与真实临时 Git 仓库在无窗口测试环境驱动实际 GPUI 元素（点击、键盘、剪贴板）；关键控件带 debug selector
 - 领域模型与 camelCase serde 契约（纯 Rust，供应用边界和测试使用）
@@ -65,15 +67,16 @@
 - 写后总是重新读取状态并发布新 revision；提交失败不自动重试，由 UI 刷新真实状态后让用户决定
 - 单 hunk 与多 hunk 暂存服务：`stage_hunks(repository_id, expected_revision, path, hunk_indices, expected_diff_fingerprint)` 与 `unstage_hunks(...)`（`stage_hunk`/`unstage_hunk` 保留为单元素切片包装）在写锁/fresh status/revision 后要求文件仍对应正确 side、无冲突、`FileChangeKind::Modified`；拒绝空索引切片，对索引排序去重并逐一检查界内；读取 fresh diff 并转 `FileDiffView`，拒绝 binary，要求 `diff_fingerprint()`（对 path、side、binary、added/removed 计数、hunk 元数据与每行 kind/行号/内容做确定性 FNV-1a）等于 UI 携带值；任一校验失败都返回 `invalid_input`，不调用 apply。通过后仅调用一次 `GitEngine::apply_hunks` 应用选中集合，并发布新快照。该指纹检查捕获 `status` flags 不变但工作树 diff 内容已变化的外部编辑；只支持 Modified，不支持 Added/Deleted/Renamed/Copied/TypeChanged/untracked/conflicted/binary
 - 逐行暂存服务：`stage_lines(repository_id, expected_revision, path, line_selections: &[DiffLineSelection], expected_diff_fingerprint)` 与 `unstage_lines(...)` 复用 `prepare_partial_change` 的写锁/fresh status/revision、无冲突、`Modified`、非 binary 与 fingerprint 校验；拒绝空切片、越界 hunk/line、Context/Note 目标，以及会改写未选 no-final-newline 边界的选择（均 `invalid_input`，不调用 apply）。边界判定由 contracts 的 `FileDiffView::line_selection_changes_no_newline_boundary` 提供，桌面预警与服务拒绝复用同一实现。`DiffLineSelection` 领域值类型按 `(hunk_index, line_index)` 排序去重，通过后仅调用一次 `GitEngine::apply_lines` 并发布新快照。只支持 Modified，不支持 Added/Deleted/Renamed/Copied/TypeChanged/untracked/conflicted/binary
+- CI 平台修复（2027-01-02）：Windows 的两个 GPUI 用例失败由 `tempfile` 的 8.3 短路径（如 `RUNNER~1`）与 Git 输出的长路径（`runneradmin`）不一致引起；`Registry` 的路径比较键对已存在路径先经 `fs::canonicalize` 取规范位置（也覆盖符号链接与 macOS `/var` 别名），不存在路径退回词法比较，原路径拼写仍原样存储；两个 GPUI 测试改用规范路径比较；`git_cli.rs` 的 `CREATE_NO_WINDOW` 仅在 `#[cfg(windows)]` 下定义，修复 macOS `Lint` 的 dead_code
 - 更新了 README、CI 和本进度；历史长文档顶部已标注其 Tauri/WebView 部分被 ADR-0002 取代
 
 ## 当前验证证据
 
 - `cargo fmt --all -- --check`：通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过
-- `cargo test --workspace`：**227 个测试通过**（桌面 crate 90 个，其中 67 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 30 个、真实仓库集成 75 个、SQLite 集成 17 个、doc test 1 个）
-- 本轮新增 63 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 17 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个、别名编辑 1 个、原生文件夹选择 1 个、备份/恢复 UI 1 个
-- CI 状态（2027-01-01，fd0628c 的 Rust workspace [run 53157302892](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53157302892)）：Checkout 在 Windows/macOS 已成功（v7.0.1 修复生效）；Windows 的 fmt/clippy 通过但在 `Test workspace` 退出 1，macOS 的 Format 通过但在 `Lint` 退出 101，两边后续构建步骤被跳过。匿名 API 不返回失败日志或 annotations，当前尚未定位具体失败断言；需用有权限的日志或本地平台复现修复后再宣称 CI 通过
+- `cargo test --workspace`：**229 个测试通过**（Windows 本地；桌面 crate 90 个，其中 67 个 GPUI 交互测试；application 8 个、contracts 4 个、domain 2 个、infra 单元 31 个、真实仓库集成 75 个、SQLite 集成 18 个、doc test 1 个；macOS/Linux 另有 1 个 `#[cfg(unix)]` symlink 单元测试，共 230 个）
+- 2027-01-01 轮新增 63 个测试：文本编辑器 15 个、全应用键盘/可访问性 6 个、SQLite 单元 7 个、SQLite 集成 17 个、registry doc test 1 个、SQLite 接入 4 个、编辑器追加 4 个、自动滚动 1 个、IME 下划线 2 个、最近仓库 UI 2 个、卸载焦点恢复 1 个、别名编辑 1 个、原生文件夹选择 1 个、备份/恢复 UI 1 个；2027-01-02 新增 2 个（Windows 本地）：canonical path 单元 1 个、SQLite 集成 1 个；macOS/Linux 另有 1 个 Unix symlink 单元测试
+- CI 状态（2027-01-02）：fd0628c 的 Rust workspace [run 53157302892](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53157302892) 失败已定位：Windows `Test workspace` 的两个 GPUI 用例比较了 8.3 短路径与 Git 长路径，macOS `Lint` 将仅 Windows 使用的 `CREATE_NO_WINDOW` 判为 dead_code。修复已在本地通过 fmt/clippy/test/build（Windows，229 个测试）；下一次推送后的 Windows/macOS 完整结果待确认，确认前不宣称 CI 通过
   - 含真实仓库的 stage/commit/amend
   - 真实仓库单 hunk 暂存：两个分隔 hunk 的文件中先 `stage_hunk(0)` → index 只含第一处改动、工作树仍含两处（`MM`）；旧 fingerprint 被 `invalid_input` 拒绝且 index 不变；重新读取后 stage 剩余 hunk → 两项都 staged 且 unstaged diff 为空；读取 staged diff 后 `unstage_hunk(0)` → 只剩第二处 staged（`MM`）；再 unstage 剩余 hunk → 回到纯 unstaged、工作树始终不变；每一步核对 index/worktree/diff/status
   - 真实仓库多 hunk 批量：30 行文件改第 2/15/28 行形成 3 个 hunk；`stage_hunks(&[0, 99])` 因混合有效/越界索引被 `invalid_input` 拒绝且 index 不写；`stage_hunks(&[2, 0, 2])` 去重排序后只把第 1、3 个 hunk 写入 index（第 2 个仍在 unstaged，状态 `MM`）；旧 fingerprint 再提交被 `invalid_input` 拒绝；stage 剩余 hunk 后全部 staged，读 staged diff 后 `unstage_hunks(&[2, 0])` 只反向应用第 1、3 个 hunk（只留第 2 个 staged，状态 `MM`）；再 unstage 剩余 hunk 回到纯 unstaged，全程工作树字节不变；空索引切片批量请求被 `invalid_input` 拒绝且 index 不变
@@ -199,7 +202,7 @@
 
 ## 下一步（按顺序）
 
-1. **先恢复 Windows/macOS CI 绿灯。** fd0628c 的 Windows job 在 `Test workspace` 退出 1，macOS job 在 `Lint` 退出 101，后续构建被跳过；Checkout 已恢复，不再重复处理 v4 问题。用有权限的 Actions 日志或本地平台复现定位这两个失败，修复后连同当前未提交的别名编辑、原生文件夹选择器、registry 备份/恢复切片提交并推送，以两平台完整通过为准；此门禁未绿前不扩大功能面。
+1. **确认 Windows/macOS CI 绿灯。** fd0628c 的失败已定位并修复：Windows `Test workspace` 是 8.3 短路径与 Git 长路径比较失败（registry 对已存在路径按 canonical 位置比较、GPUI 测试按 canonical 比较），macOS `Lint` 的仅 Windows 常量已加 `#[cfg(windows)]`。本地 fmt/clippy/test/build 已通过（Windows，229 个测试）；推送后以两平台完整流水线（含 build）全部通过为准，此门禁未绿前不扩大功能面。
 2. **完成真实桌面验证。** 保留 2027-01-01 的 UIA 只读结果；人工验证真实中文 IME、实体屏幕阅读器、剪贴板与鼠标拖选，以及原生文件夹选择器、registry 备份/恢复保存/选择对话框和恢复确认。`window.getScreenshot()` 仍返回 `WINDOW_CHANGED`，不能以 GPUI 模拟测试或 UIA 树替代。
 3. **原生壳。** 继续原生菜单与单实例入口（覆盖第二个实例的参数转交和已有窗口唤起），再评估拖放；之后进入打包、签名与更新能力。
 4. **可访问性与操作体验收尾。** 评估 GPUI 0.3 限制下的 disabled 语义呈现、todo 编辑器 label/reset、hooks 失败工作流与并发请求；Discard 的后续保持为回收站及 staged-only/rename 等恢复语义，不扩大自动重试。
