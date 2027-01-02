@@ -306,12 +306,16 @@ the Windows-only `CREATE_NO_WINDOW` constant being unused, now gated with
 macOS `Test workspace` step then failed in three GPUI rebase tests whose
 temporary `GIT_SEQUENCE_EDITOR` scripts used GNU-only `sed -i` (BSD sed rejects
 it). Those scripts, plus four identical helpers in the infra rebase tests, now
-use POSIX `awk` with a temporary file and rename. Local Windows fmt/clippy/test
-pass (229 tests); the next pushed run must confirm macOS, including the build
-step, before CI counts as green. GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
+use POSIX `awk` with a temporary file and rename. CI is green on `22c5009`
+([run #7](https://github.com/pangu-cn/github-desktop-rust/actions/runs/53270105139)):
+Windows and macOS each pass format, lint, test workspace and the native build.
+GPUI's `test-support` dependency requires `proptest 1.12.0`; if a
 Cargo mirror has a stale index and cannot resolve it, temporarily fetch from
-crates.io or update the mirror. A visible-desktop (non-headless) manual smoke
-and real IME composition are still separate follow-ups.
+crates.io or update the mirror. Real-window UIA checks on 2027-01-02 covered
+the native save/open/folder dialogs, restore cancel/confirm, opening a recent
+repository, Tab traversal, clipboard-paste commit and mouse drag selection (see
+[implementation progress](docs/implementation-progress.md)); real IME
+composition and screen-reader playback remain manual follow-ups.
 
 ## Architecture
 
